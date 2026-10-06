@@ -254,14 +254,14 @@ func TestPieceExpirationPeriodicFlushing(t *testing.T) {
 	err = store.SetExpiration(ctx, satelliteID, pieceID, now.Add(24*time.Hour), 123)
 	require.NoError(t, err)
 
+	// the flush ticker may fire late on a loaded machine, so poll instead of
+	// sleeping a fixed amount of time.
 	dataFile := store.fileForKey(makeHourKey(satelliteID, now.Add(24*time.Hour)))
-	time.Sleep(150 * time.Millisecond)
-	st, err := os.Stat(dataFile)
-	require.NoError(t, err)
-
-	size := st.Size()
 	const recordSize = int64(len(storj.PieceID{})) + 8
-	require.Equal(t, recordSize, size)
+	require.Eventually(t, func() bool {
+		st, err := os.Stat(dataFile)
+		return err == nil && st.Size() == recordSize
+	}, 10*time.Second, 10*time.Millisecond)
 }
 
 func TestLastExpiredFiles(t *testing.T) {
