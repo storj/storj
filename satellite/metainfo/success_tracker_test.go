@@ -7,10 +7,12 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/spacemonkeygo/monkit/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"storj.io/common/storj"
+	"storj.io/common/testrand"
 	"storj.io/storj/satellite/nodeselection"
 )
 
@@ -434,4 +436,29 @@ func TestBitshiftNoiseTracker(t *testing.T) {
 		require.True(t, 64 <= val && val < 64+32)
 	}
 	require.Greater(t, len(got), 1) // ensure there was at least some noise
+}
+
+func TestTrackersStats(t *testing.T) {
+	newTracker, ok := GetNewSuccessTracker("bitshift")
+	require.True(t, ok)
+
+	dedicated := testrand.NodeID()
+	trackers := NewTrackers(Config{}, []storj.NodeID{dedicated}, func(id storj.NodeID) SuccessTracker {
+		return newTracker()
+	}, NewPercentSuccessTracker(), NewPercentSuccessTracker(), nil)
+
+	trackers.NodeCommitted(dedicated, testrand.NodeID())
+	trackers.NodeCommitted(testrand.NodeID(), testrand.NodeID())
+	trackers.NodeCancelled(testrand.NodeID(), testrand.NodeID())
+
+	counts := map[string]float64{}
+	trackers.Stats(func(key monkit.SeriesKey, field string, val float64) {
+		if key.Measurement == "bitshift_tracker" && field == "count" {
+			counts[key.Tags.Get("uplink_id")] = val
+		}
+	})
+	require.Equal(t, map[string]float64{
+		dedicated.String(): 1,
+		"global":           2,
+	}, counts)
 }

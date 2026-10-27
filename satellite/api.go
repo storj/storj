@@ -275,8 +275,6 @@ func NewAPI(log *zap.Logger, full *identity.FullIdentity, db DB,
 		if !ok {
 			return nil, errs.New("Unknown success tracker kind %q", config.Metainfo.SuccessTrackerKind)
 		}
-		monkit.ScopeNamed(mon.Name() + ".success_trackers").Chain(newTracker())
-
 		failureTracker := metainfo.NewStochasticPercentSuccessTracker(float32(config.Metainfo.FailureTrackerChanceToSkip))
 		monkit.ScopeNamed(mon.Name() + ".failure_tracker").Chain(failureTracker)
 
@@ -289,6 +287,7 @@ func NewAPI(log *zap.Logger, full *identity.FullIdentity, db DB,
 			return newTracker()
 		}, failureTracker, retryTracker, peer.TrustedUplinks)
 		monkit.ScopeNamed(mon.Name() + ".load_tracker").Chain(peer.Trackers.GetLoadTracker())
+		monkit.ScopeNamed(mon.Name() + ".success_trackers").Chain(peer.Trackers)
 		peer.TrackerMonitor.Register(peer.Trackers)
 
 		peer.Services.Add(lifecycle.Item{

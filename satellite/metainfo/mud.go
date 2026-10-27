@@ -45,8 +45,6 @@ func Module(ball *mud.Ball) {
 		if !ok {
 			return nil, errs.New("Unknown success tracker kind %q", cfg.SuccessTrackerKind)
 		}
-		monkit.ScopeNamed(mon.Name() + ".success_trackers").Chain(newTracker())
-
 		failureTracker := NewStochasticPercentSuccessTracker(float32(cfg.FailureTrackerChanceToSkip))
 		monkit.ScopeNamed(mon.Name() + ".failure_tracker").Chain(failureTracker)
 
@@ -56,6 +54,7 @@ func Module(ball *mud.Ball) {
 		trackers := NewTrackers(cfg, approvedUplinks, func(uplink storj.NodeID) SuccessTracker {
 			return newTracker()
 		}, failureTracker, retryTracker, trustedUplinks)
+		monkit.ScopeNamed(mon.Name() + ".success_trackers").Chain(trackers)
 
 		monkit.ScopeNamed(mon.Name() + ".load_tracker").Chain(trackers.GetLoadTracker())
 		monitor.Register(trackers)
