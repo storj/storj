@@ -290,13 +290,8 @@ func TestUsageReport(t *testing.T) {
 				"email", "project_name", "public_id", "month", "tier",
 				"storage_gb_month", "egress_gb", "segment_month", "min_file_size_gb_month", "min_retention_gb_month",
 				"min_storage_gb_month", "storage_overage_gb_month",
-				"storage standard price", "storage discount", "storage billable price",
-				"egress standard price", "egress discount", "egress billable price",
-				"segment standard price", "segment discount", "segment billable price",
-				"min_file_size standard price", "min_file_size discount", "min_file_size billable price",
-				"min_retention standard price", "min_retention discount", "min_retention billable price",
-				"min_storage standard price", "min_storage discount", "min_storage billable price",
-				"storage_overage standard price", "storage_overage discount", "storage_overage billable price",
+				"storage price", "egress price", "segment price", "min_file_size price", "min_retention price",
+				"min_storage price", "storage_overage price",
 				"Grand Total",
 			}, records[0])
 
@@ -305,54 +300,28 @@ func TestUsageReport(t *testing.T) {
 				{
 					"a@sns.test", "'=a1", publicID(projectA1), period, "standard tier",
 					"1800", "100", "0", "200", "10", "0", "0",
-					"12.60", "-3.15", "9.45",
-					"0.70", "-0.18", "0.52",
-					"0.00", "0.00", "0.00",
-					"1.40", "-0.35", "1.05",
-					"0.07", "-0.02", "0.05",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
+					"9.45", "0.52", "0.00", "1.05", "0.05", "0.00", "0.00",
 					"11.07",
 				},
 				{
 					"a@sns.test", "a2", publicID(projectA2), period, "standard tier",
 					"0", "100", "0", "0", "0", "0", "0",
-					"0.00", "0.00", "0.00",
-					"0.70", "-0.18", "0.52",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
+					"0.00", "0.52", "0.00", "0.00", "0.00", "0.00", "0.00",
 					"0.52",
 				},
 				{
 					"a@sns.test", "a2", publicID(projectA2), period, "advanced tier",
 					"2000", "0", "0", "0", "0", "0", "0",
-					"20.00", "0.00", "20.00",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
+					"20.00", "0.00", "0.00", "0.00", "0.00", "0.00", "0.00",
 					"20.00",
 				},
 				{
 					"", "", "", "", "",
 					"3800", "200", "0", "200", "10", "0", "0",
-					"32.60", "-3.15", "29.45",
-					"1.40", "-0.36", "1.04",
-					"0.00", "0.00", "0.00",
-					"1.40", "-0.35", "1.05",
-					"0.07", "-0.02", "0.05",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
+					"29.45", "1.04", "0.00", "1.05", "0.05", "0.00", "0.00",
 					"31.59",
 				},
-				append([]string{"Standard billing amount", "35.47"}, make([]string, 32)...),
-				append([]string{"Discount", "-3.88"}, make([]string, 32)...),
-				append([]string{"Total amount", "31.59"}, make([]string, 32)...),
+				append([]string{"Total amount", "31.59"}, make([]string, 18)...),
 			}, records[1:])
 		})
 	})
@@ -487,13 +456,7 @@ func TestUsageReport_MinimumStorage(t *testing.T) {
 				return []string{
 					user.Email, project.Name, project.PublicID.String(), period, "committed tier",
 					"2000", "0", "0", "0", "0", "0", "0",
-					"12.00", "-2.40", "9.60",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
+					"9.60", "0.00", "0.00", "0.00", "0.00", "0.00", "0.00",
 					"9.60",
 				}
 			}
@@ -503,13 +466,7 @@ func TestUsageReport_MinimumStorage(t *testing.T) {
 				{
 					userA.Email, "", "", period, "committed tier",
 					"0", "0", "0", "0", "0", "1000", "0",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
-					"6.00", "-1.20", "4.80",
-					"0.00", "0.00", "0.00",
+					"0.00", "0.00", "0.00", "0.00", "0.00", "4.80", "0.00",
 					"4.80",
 				},
 				projectRow(userB, projectB1),
@@ -518,34 +475,20 @@ func TestUsageReport_MinimumStorage(t *testing.T) {
 				{
 					userB.Email, "", "", period, "committed tier",
 					"0", "0", "0", "0", "0", "0", "1000",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
-					"1.00", "-0.20", "0.80",
+					"0.00", "0.00", "0.00", "0.00", "0.00", "0.00", "0.80",
 					"0.80",
 				},
 				projectRow(userC, projectC1),
 				{
 					"", "", "", "", "",
 					"12000", "0", "0", "0", "0", "1000", "1000",
-					"72.00", "-14.40", "57.60",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
-					"0.00", "0.00", "0.00",
-					"6.00", "-1.20", "4.80",
-					"1.00", "-0.20", "0.80",
+					"57.60", "0.00", "0.00", "0.00", "0.00", "4.80", "0.80",
 					"63.20",
 				},
-				// the invoices are $30.00 of storage with a $6.00 discount for userA, and $30.00 of storage
-				// and $7.00 of overage storage with a $7.40 discount for userB. Like every report row, userC's
-				// project row is there although free users aren't invoiced.
-				append([]string{"Standard billing amount", "79.00"}, make([]string, 32)...),
-				append([]string{"Discount", "-15.80"}, make([]string, 32)...),
-				append([]string{"Total amount", "63.20"}, make([]string, 32)...),
+				// the invoices are $30.00 of storage less 20% for userA ($24.00), and $30.00 of storage and $7.00
+				// of overage storage less 20% for userB ($29.60). Like every report row, userC's $9.60 project
+				// row is there although free users aren't invoiced.
+				append([]string{"Total amount", "63.20"}, make([]string, 18)...),
 			}, records[1:])
 		})
 	})

@@ -83,12 +83,7 @@
                 </template>
 
                 <template #item.productName="{ item }">
-                    <span class="text-no-wrap">
-                        {{ item.productName }}
-                        <v-chip v-if="hasDiscount(item)" color="success" variant="tonal" size="small" class="ml-1 font-weight-medium">
-                            -{{ item.discountPercent }}%
-                        </v-chip>
-                    </span>
+                    <span class="text-no-wrap">{{ item.productName }}</span>
                 </template>
 
                 <template #item.storageGBMonth="{ item }">
@@ -107,14 +102,6 @@
                     {{ formatUsage(item.minRetentionGBMonth) }}
                 </template>
 
-                <template #item.total.standardCents="{ item }">
-                    {{ centsToDollars(item.total.standardCents) }}
-                </template>
-
-                <template #item.total.discountCents="{ item }">
-                    {{ formatDiscount(item.total.discountCents) }}
-                </template>
-
                 <template #item.total.billableCents="{ item }">
                     <span class="font-weight-bold">{{ centsToDollars(item.total.billableCents) }}</span>
                 </template>
@@ -127,17 +114,13 @@
                                     <tr>
                                         <th>Usage</th>
                                         <th class="text-end">Amount</th>
-                                        <th class="text-end">Standard Price</th>
-                                        <th class="text-end">Discount</th>
-                                        <th class="text-end">Billable Price</th>
+                                        <th class="text-end">Price</th>
                                     </tr>
                                 </thead>
                                 <tbody>
                                     <tr v-for="row in breakdown(item)" :key="row.name">
                                         <td>{{ row.name }}</td>
                                         <td class="text-end">{{ row.amount }}</td>
-                                        <td class="text-end">{{ centsToDollars(row.charge.standardCents) }}</td>
-                                        <td class="text-end">{{ formatDiscount(row.charge.discountCents) }}</td>
                                         <td class="text-end">{{ centsToDollars(row.charge.billableCents) }}</td>
                                     </tr>
                                 </tbody>
@@ -190,7 +173,6 @@ import {
     VAlert,
     VBtn,
     VCard,
-    VChip,
     VCol,
     VContainer,
     VDataTable,
@@ -249,9 +231,7 @@ const headers: DataTableHeader[] = [
     { title: 'Egress (GB)', key: 'egressGB', align: 'end', sortable: false },
     { title: 'Min. Object Size (GB-mo)', key: 'minObjectSizeGBMonth', align: 'end', sortable: false },
     { title: 'Min. Retention (GB-mo)', key: 'minRetentionGBMonth', align: 'end', sortable: false },
-    { title: 'Standard', key: 'total.standardCents', align: 'end', sortable: false },
-    { title: 'Discount', key: 'total.discountCents', align: 'end', sortable: false },
-    { title: 'Billable', key: 'total.billableCents', align: 'end', sortable: false },
+    { title: 'Total', key: 'total.billableCents', align: 'end', sortable: false },
     { title: '', key: 'data-table-expand' },
 ];
 
@@ -287,16 +267,8 @@ function itemKey(item: UsageReportItem): string {
     return `${item.projectID}-${item.productID}`;
 }
 
-function hasDiscount(item: UsageReportItem): boolean {
-    return Number(item.discountPercent) > 0;
-}
-
 function formatUsage(value: number): string {
     return usageFormatter.format(value);
-}
-
-function formatDiscount(cents: number): string {
-    return cents ? `-${centsToDollars(cents)}` : centsToDollars(0);
 }
 
 /**

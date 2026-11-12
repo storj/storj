@@ -490,13 +490,8 @@ var usageReportCSVHeader = []string{
 	"email", "project_name", "public_id", "month", "tier",
 	"storage_gb_month", "egress_gb", "segment_month", "min_file_size_gb_month", "min_retention_gb_month",
 	"min_storage_gb_month", "storage_overage_gb_month",
-	"storage standard price", "storage discount", "storage billable price",
-	"egress standard price", "egress discount", "egress billable price",
-	"segment standard price", "segment discount", "segment billable price",
-	"min_file_size standard price", "min_file_size discount", "min_file_size billable price",
-	"min_retention standard price", "min_retention discount", "min_retention billable price",
-	"min_storage standard price", "min_storage discount", "min_storage billable price",
-	"storage_overage standard price", "storage_overage discount", "storage_overage billable price",
+	"storage price", "egress price", "segment price", "min_file_size price", "min_retention price",
+	"min_storage price", "storage_overage price",
 	"Grand Total",
 }
 
@@ -523,18 +518,13 @@ func csvText(text string) string {
 }
 
 // usageReportCSVTotals returns the CSV rows of the totals of a usage report: a row with the totals of
-// each column followed by the totals of the report. All the rows have as many columns as the header.
+// each column followed by the total amount of the report. All the rows have as many columns as the header.
 func usageReportCSVTotals(totals UsageReportItem) [][]string {
-	totalRow := func(name string, cents int64) []string {
-		row := make([]string, len(usageReportCSVHeader))
-		row[0], row[1] = name, formatCents(cents)
-		return row
-	}
+	totalAmount := make([]string, len(usageReportCSVHeader))
+	totalAmount[0], totalAmount[1] = "Total amount", formatCents(totals.Total.BillableCents)
 	return [][]string{
 		append(make([]string, 5), usageReportCSVValues(totals)...),
-		totalRow("Standard billing amount", totals.Total.StandardCents),
-		totalRow("Discount", -totals.Total.DiscountCents),
-		totalRow("Total amount", totals.Total.BillableCents),
+		totalAmount,
 	}
 }
 
@@ -549,12 +539,9 @@ func usageReportCSVValues(item UsageReportItem) []string {
 		formatUsage(item.MinStorageGBMonth),
 		formatUsage(item.StorageOverageGBMonth),
 	}
+	// only the billable price of each usage is in the CSV, since product discounts aren't used yet.
 	for _, charge := range []UsageReportCharge{item.Storage, item.Egress, item.Segment, item.MinObjectSize, item.MinRetention, item.MinStorage, item.StorageOverage} {
-		values = append(values,
-			formatCents(charge.StandardCents),
-			formatCents(-charge.DiscountCents),
-			formatCents(charge.BillableCents),
-		)
+		values = append(values, formatCents(charge.BillableCents))
 	}
 	return append(values, formatCents(item.Total.BillableCents))
 }

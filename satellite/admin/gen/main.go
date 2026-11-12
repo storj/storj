@@ -548,11 +548,11 @@ func main() {
 		ResponseType: "text/csv",
 		ResponseDocumentation: "CSV file with one row per project and product: email, project_name, public_id, month," +
 			" tier, the usage (storage_gb_month, egress_gb, segment_month, min_file_size_gb_month," +
-			" min_retention_gb_month, min_storage_gb_month, storage_overage_gb_month) and the standard price, discount" +
-			" and billable price in dollars of each usage, followed by the Grand Total. The rows of an account's" +
+			" min_retention_gb_month, min_storage_gb_month, storage_overage_gb_month) and the price" +
+			" in dollars of each usage, followed by the Grand Total. The rows of an account's" +
 			" projects are followed by a row without a project for each product with a minimum storage, with the" +
 			" storage below the minimum or the extra price of the storage above it. The last rows hold the totals of" +
-			" each column, the standard billing amount, the discount and the total amount.",
+			" each column and the total amount.",
 		SkipClientGeneration: true,
 		Settings: map[any]any{
 			authPermsKey: []backoffice.Permission{
