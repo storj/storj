@@ -33,6 +33,8 @@ func TestUsageReport(t *testing.T) {
 		standardProductID int32 = 1
 		advancedProductID int32 = 2
 		advancedPlacement       = storj.PlacementConstraint(12)
+		// standardEUPlacement is priced by the standard product too.
+		standardEUPlacement = storj.PlacementConstraint(13)
 	)
 
 	testplanet.Run(t, testplanet.Config{
@@ -40,7 +42,7 @@ func TestUsageReport(t *testing.T) {
 		Reconfigure: testplanet.Reconfigure{
 			Satellite: func(_ *zap.Logger, _ int, config *satellite.Config) {
 				config.Placement = nodeselection.ConfigurablePlacementRule{
-					PlacementRules: `0:annotation("location", "standard");12:annotation("location", "advanced")`,
+					PlacementRules: `0:annotation("location", "standard");12:annotation("location", "advanced");13:annotation("location", "standard-eu")`,
 				}
 				config.Payments.Products.SetMap(map[int32]paymentsconfig.ProductUsagePrice{
 					standardProductID: {
@@ -59,6 +61,7 @@ func TestUsageReport(t *testing.T) {
 				config.Payments.PlacementPriceOverrides.SetMap(map[int]int32{
 					int(storj.DefaultPlacement): standardProductID,
 					int(advancedPlacement):      advancedProductID,
+					int(standardEUPlacement):    standardProductID,
 				})
 				config.Payments.StripeCoinPayments.PopulateMinObjectSizeInvoiceLineItem = true
 				config.Payments.StripeCoinPayments.PopulateMinRetentionInvoiceLineItem = true
@@ -139,7 +142,16 @@ func TestUsageReport(t *testing.T) {
 
 		projectA2 := newProject(userA, "a2")
 		addStorage(projectA2, "advanced", advancedPlacement, bytes2000GBMonth, 0)
-		addEgress(projectA2, "standard", 100e9)
+		// the egress of a product is reported once although it's in two placements of the product.
+		addEgress(projectA2, "standard", 50e9)
+		placement := standardEUPlacement
+		_, err := sat.DB.Attribution().Insert(ctx, &attribution.Info{
+			ProjectID:  projectA2.ID,
+			BucketName: []byte("standard-eu"),
+			Placement:  &placement,
+		})
+		require.NoError(t, err)
+		addEgress(projectA2, "standard-eu", 50e9)
 
 		// projects without usage aren't reported.
 		newProject(userA, "a3")
@@ -162,6 +174,7 @@ func TestUsageReport(t *testing.T) {
 			ProductID:            standardProductID,
 			ProductName:          "standard tier",
 			DiscountPercent:      "25",
+			Placements:           []storj.PlacementConstraint{storj.DefaultPlacement},
 			StorageGBMonth:       1800,
 			EgressGB:             100,
 			MinObjectSizeGBMonth: 200,
@@ -181,6 +194,7 @@ func TestUsageReport(t *testing.T) {
 			ProductID:       standardProductID,
 			ProductName:     "standard tier",
 			DiscountPercent: "25",
+			Placements:      []storj.PlacementConstraint{storj.DefaultPlacement, standardEUPlacement},
 			EgressGB:        100,
 			Egress:          charge(70, 18),
 			Total:           charge(70, 18),
@@ -195,6 +209,7 @@ func TestUsageReport(t *testing.T) {
 			ProductID:       advancedProductID,
 			ProductName:     "advanced tier",
 			DiscountPercent: "0",
+			Placements:      []storj.PlacementConstraint{advancedPlacement},
 			StorageGBMonth:  2000,
 			Storage:         charge(2000, 0),
 			Total:           charge(2000, 0),
@@ -287,7 +302,7 @@ func TestUsageReport(t *testing.T) {
 			require.NoError(t, err)
 
 			require.Equal(t, []string{
-				"email", "project_name", "public_id", "month", "tier",
+				"email", "project_name", "public_id", "month", "tier", "placements",
 				"storage_gb_month", "egress_gb", "segment_month", "min_file_size_gb_month", "min_retention_gb_month",
 				"min_storage_gb_month", "storage_overage_gb_month",
 				"storage price", "egress price", "segment price", "min_file_size price", "min_retention price",
@@ -298,30 +313,30 @@ func TestUsageReport(t *testing.T) {
 			publicID := func(project *console.Project) string { return project.PublicID.String() }
 			require.Equal(t, [][]string{
 				{
-					"a@sns.test", "'=a1", publicID(projectA1), period, "standard tier",
+					"a@sns.test", "'=a1", publicID(projectA1), period, "standard tier", "standard (0)",
 					"1800", "100", "0", "200", "10", "0", "0",
 					"9.45", "0.52", "0.00", "1.05", "0.05", "0.00", "0.00",
 					"11.07",
 				},
 				{
-					"a@sns.test", "a2", publicID(projectA2), period, "standard tier",
+					"a@sns.test", "a2", publicID(projectA2), period, "standard tier", "standard (0), standard-eu (13)",
 					"0", "100", "0", "0", "0", "0", "0",
 					"0.00", "0.52", "0.00", "0.00", "0.00", "0.00", "0.00",
 					"0.52",
 				},
 				{
-					"a@sns.test", "a2", publicID(projectA2), period, "advanced tier",
+					"a@sns.test", "a2", publicID(projectA2), period, "advanced tier", "advanced (12)",
 					"2000", "0", "0", "0", "0", "0", "0",
 					"20.00", "0.00", "0.00", "0.00", "0.00", "0.00", "0.00",
 					"20.00",
 				},
 				{
-					"", "", "", "", "",
+					"", "", "", "", "", "",
 					"3800", "200", "0", "200", "10", "0", "0",
 					"29.45", "1.04", "0.00", "1.05", "0.05", "0.00", "0.00",
 					"31.59",
 				},
-				append([]string{"Total amount", "31.59"}, make([]string, 18)...),
+				append([]string{"Total amount", "31.59"}, make([]string, 19)...),
 			}, records[1:])
 		})
 	})
@@ -415,6 +430,7 @@ func TestUsageReport_MinimumStorage(t *testing.T) {
 				ProductName:         "committed tier",
 				DiscountPercent:     "20",
 				MinimumStorageBytes: 5e12,
+				Placements:          []storj.PlacementConstraint{storj.DefaultPlacement},
 				StorageGBMonth:      2000,
 				Storage:             charge(1200, 240),
 				Total:               charge(1200, 240),
@@ -454,7 +470,7 @@ func TestUsageReport_MinimumStorage(t *testing.T) {
 
 			projectRow := func(user *console.User, project *console.Project) []string {
 				return []string{
-					user.Email, project.Name, project.PublicID.String(), period, "committed tier",
+					user.Email, project.Name, project.PublicID.String(), period, "committed tier", "0",
 					"2000", "0", "0", "0", "0", "0", "0",
 					"9.60", "0.00", "0.00", "0.00", "0.00", "0.00", "0.00",
 					"9.60",
@@ -464,7 +480,8 @@ func TestUsageReport_MinimumStorage(t *testing.T) {
 				projectRow(userA, projectA1),
 				projectRow(userA, projectA2),
 				{
-					userA.Email, "", "", period, "committed tier",
+					// the adjustments are for all the user's storage of the product, not for a placement.
+					userA.Email, "", "", period, "committed tier", "",
 					"0", "0", "0", "0", "0", "1000", "0",
 					"0.00", "0.00", "0.00", "0.00", "0.00", "4.80", "0.00",
 					"4.80",
@@ -473,14 +490,14 @@ func TestUsageReport_MinimumStorage(t *testing.T) {
 				projectRow(userB, projectB2),
 				projectRow(userB, projectB3),
 				{
-					userB.Email, "", "", period, "committed tier",
+					userB.Email, "", "", period, "committed tier", "",
 					"0", "0", "0", "0", "0", "0", "1000",
 					"0.00", "0.00", "0.00", "0.00", "0.00", "0.00", "0.80",
 					"0.80",
 				},
 				projectRow(userC, projectC1),
 				{
-					"", "", "", "", "",
+					"", "", "", "", "", "",
 					"12000", "0", "0", "0", "0", "1000", "1000",
 					"57.60", "0.00", "0.00", "0.00", "0.00", "4.80", "0.80",
 					"63.20",
@@ -488,7 +505,7 @@ func TestUsageReport_MinimumStorage(t *testing.T) {
 				// the invoices are $30.00 of storage less 20% for userA ($24.00), and $30.00 of storage and $7.00
 				// of overage storage less 20% for userB ($29.60). Like every report row, userC's $9.60 project
 				// row is there although free users aren't invoiced.
-				append([]string{"Total amount", "63.20"}, make([]string, 18)...),
+				append([]string{"Total amount", "63.20"}, make([]string, 19)...),
 			}, records[1:])
 		})
 	})

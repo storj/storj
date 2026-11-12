@@ -515,7 +515,8 @@ func main() {
 		Name: "Get usage report",
 		Description: "Gets a page of the usage report of a month (period in YYYY-MM format). The report holds the" +
 			" usage and charges of the active projects of active accounts that have usage in the month, one item per" +
-			" product, priced by the product of each placement and discounted by the product discount. The usage is" +
+			" product, priced by the product of each placement and discounted by the product discount. Each item has" +
+			" the placements whose usage it is for. The usage is" +
 			" the billed usage of each project, e.g. egress after the free egress of the product. Bandwidth rollups" +
 			" older than rollup-archive.archive-age (90 days by default) are archived and not counted. The minimum" +
 			" storage adjustments of accounts are only in the CSV file. Pages hold at most 100 projects. Pass the" +
@@ -547,7 +548,7 @@ func main() {
 		},
 		ResponseType: "text/csv",
 		ResponseDocumentation: "CSV file with one row per project and product: email, project_name, public_id, month," +
-			" tier, the usage (storage_gb_month, egress_gb, segment_month, min_file_size_gb_month," +
+			" tier, placements (e.g. \"global (0), select (12)\"), the usage (storage_gb_month, egress_gb, segment_month, min_file_size_gb_month," +
 			" min_retention_gb_month, min_storage_gb_month, storage_overage_gb_month) and the price" +
 			" in dollars of each usage, followed by the Grand Total. The rows of an account's" +
 			" projects are followed by a row without a project for each product with a minimum storage, with the" +

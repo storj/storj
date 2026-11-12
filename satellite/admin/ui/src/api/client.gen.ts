@@ -595,6 +595,7 @@ export class UsageReportItem {
     productName: string;
     discountPercent: string;
     minimumStorageBytes: number;
+    placements: number[] | null;
     storageGBMonth: number;
     egressGB: number;
     segmentMonth: number;

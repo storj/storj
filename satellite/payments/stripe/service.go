@@ -693,7 +693,7 @@ func (service *Service) ProcessRecord(
 		return true, nil
 	}
 
-	err = service.getAndProcessUsages(ctx, record.ProjectID, record.ProjectPublicID, productUsages, productInfos, from, to, false)
+	err = service.getAndProcessUsages(ctx, record.ProjectID, record.ProjectPublicID, productUsages, productInfos, nil, from, to, false)
 	if err != nil {
 		return false, err
 	}
@@ -703,12 +703,14 @@ func (service *Service) ProcessRecord(
 
 // getAndProcessUsages aggregates the project's usage in the period by product into productUsages
 // and productInfos. Only the retention remainder charges that aren't billed are aggregated, unless
-// includeBilledRetention is true.
+// includeBilledRetention is true. When productPlacements isn't nil, the placements whose usage each
+// product aggregates are added to it, in ascending order.
 func (service *Service) getAndProcessUsages(
 	ctx context.Context,
 	projectID, projectPublicID uuid.UUID,
 	productUsages map[int32]accounting.ProjectUsage,
 	productInfos map[int32]payments.ProductUsagePriceModel,
+	productPlacements map[int32][]storj.PlacementConstraint,
 	from, to time.Time,
 	includeBilledRetention bool,
 ) error {
@@ -724,6 +726,12 @@ func (service *Service) getAndProcessUsages(
 		}
 
 		productID, priceModel := service.productIdAndPriceForUsageKey(ctx, projectPublicID, key)
+		if productPlacements != nil {
+			placements := productPlacements[productID]
+			placements = append(placements, placementFromUsageKey(key))
+			slices.Sort(placements)
+			productPlacements[productID] = slices.Compact(placements)
+		}
 
 		// Create or update the product usage entry.
 		if existingUsage, ok := productUsages[productID]; ok {
@@ -893,17 +901,19 @@ func (service *Service) getAndProcessUsages(
 }
 
 func (service *Service) productIdAndPriceForUsageKey(ctx context.Context, projectPublicID uuid.UUID, key string) (int32, payments.ProductUsagePriceModel) {
-	placement := int(storj.DefaultPlacement)
+	// Get price model for the placement.
+	return service.Accounts().GetPlacementPriceModel(ctx, projectPublicID, placementFromUsageKey(key))
+}
 
-	// The key format is now just "placement" (e.g., "25").
-	// Parse the placement directly from the key.
+// placementFromUsageKey returns the placement of a usage key, which is just the placement (e.g., "25"),
+// or the default placement if the key isn't a placement.
+func placementFromUsageKey(key string) storj.PlacementConstraint {
+	placement := int(storj.DefaultPlacement)
 	placement64, err := strconv.ParseInt(key, 10, 32)
 	if err == nil {
 		placement = int(placement64)
 	}
-
-	// Get price model for the placement.
-	return service.Accounts().GetPlacementPriceModel(ctx, projectPublicID, storj.PlacementConstraint(placement))
+	return storj.PlacementConstraint(placement)
 }
 
 // InvoiceItemsFromTotalProjectUsages calculates per-product Stripe invoice items from total project usages.

@@ -86,6 +86,29 @@
                     <span class="text-no-wrap">{{ item.productName }}</span>
                 </template>
 
+                <template #item.placements="{ item }">
+                    <div class="d-flex flex-nowrap ga-1">
+                        <v-chip
+                            v-for="placement in (item.placements ?? []).slice(0, MAX_VISIBLE_PLACEMENTS)"
+                            :key="placement"
+                            variant="tonal"
+                            size="small"
+                            class="font-weight-medium"
+                        >
+                            {{ appStore.getPlacementText(placement) }}
+                        </v-chip>
+                        <v-chip
+                            v-if="(item.placements?.length ?? 0) > MAX_VISIBLE_PLACEMENTS"
+                            v-tooltip="item.placements!.slice(MAX_VISIBLE_PLACEMENTS).map(appStore.getPlacementText).join(', ')"
+                            variant="tonal"
+                            size="small"
+                            class="font-weight-medium"
+                        >
+                            +{{ item.placements!.length - MAX_VISIBLE_PLACEMENTS }}
+                        </v-chip>
+                    </div>
+                </template>
+
                 <template #item.storageGBMonth="{ item }">
                     {{ formatUsage(item.storageGBMonth) }}
                 </template>
@@ -173,6 +196,7 @@ import {
     VAlert,
     VBtn,
     VCard,
+    VChip,
     VCol,
     VContainer,
     VDataTable,
@@ -186,6 +210,7 @@ import { ChevronLeft, ChevronRight, FileSpreadsheet, User } from 'lucide-vue-nex
 
 import { UsageReportCharge, UsageReportItem, UsageReportPage } from '@/api/client.gen';
 import { ROUTES } from '@/router';
+import { useAppStore } from '@/store/app';
 import { useReportsStore } from '@/store/reports';
 import { useNotify } from '@/composables/useNotify';
 import { useLatestLoading } from '@/composables/useLoading';
@@ -202,7 +227,10 @@ type BreakdownRow = {
 // the bandwidth rollups older than the default rollup-archive.archive-age are archived, so only the
 // months that started within it can be picked.
 const ROLLUP_ARCHIVE_AGE_DAYS = 90;
+// the placements after these are folded into one chip, so that the column stays narrow.
+const MAX_VISIBLE_PLACEMENTS = 2;
 
+const appStore = useAppStore();
 const reportsStore = useReportsStore();
 const notify = useNotify();
 const router = useRouter();
@@ -227,6 +255,7 @@ const headers: DataTableHeader[] = [
     { title: 'Email', key: 'userEmail', sortable: false },
     { title: 'Project', key: 'projectName', sortable: false },
     { title: 'Product', key: 'productName', sortable: false },
+    { title: 'Placements', key: 'placements', sortable: false },
     { title: 'Storage (GB-mo)', key: 'storageGBMonth', align: 'end', sortable: false },
     { title: 'Egress (GB)', key: 'egressGB', align: 'end', sortable: false },
     { title: 'Min. Object Size (GB-mo)', key: 'minObjectSizeGBMonth', align: 'end', sortable: false },

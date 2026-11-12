@@ -8,6 +8,7 @@ import (
 
 	"github.com/shopspring/decimal"
 
+	"storj.io/common/storj"
 	"storj.io/common/uuid"
 	"storj.io/storj/satellite/accounting"
 )
@@ -41,6 +42,8 @@ type ProductCharge struct {
 	MinimumRetentionFeeMBMonthCents int64 `json:"minimumRetentionFeePrice"`
 	// DiscountCents is how many cents the product discount takes off the charges above.
 	DiscountCents int64 `json:"discountPrice"`
+	// Placements are the placements whose usage the charge is for, in ascending order.
+	Placements []storj.PlacementConstraint `json:"-"`
 }
 
 // MinimumStorageCharge contains how a product's minimum storage changes the charges for a customer's storage

@@ -19,6 +19,7 @@ import (
 	"github.com/zeebo/errs"
 	"go.uber.org/zap"
 
+	"storj.io/common/storj"
 	"storj.io/common/uuid"
 	"storj.io/storj/private/api"
 	"storj.io/storj/satellite/console"
@@ -58,6 +59,9 @@ type UsageReportItem struct {
 	DiscountPercent string    `json:"discountPercent"`
 	// MinimumStorageBytes is the product's minimum storage, or 0 if it has none.
 	MinimumStorageBytes int64 `json:"minimumStorageBytes"`
+	// Placements are the placements whose usage the item is for, in ascending order. The items of the
+	// adjustments of the products with a minimum storage have none.
+	Placements []storj.PlacementConstraint `json:"placements"`
 
 	StorageGBMonth       float64 `json:"storageGBMonth"`
 	EgressGB             float64 `json:"egressGB"`
@@ -200,7 +204,7 @@ func (s *Service) DownloadUsageReport(ctx context.Context, w http.ResponseWriter
 	var totals UsageReportItem
 	writeItems := func(items []UsageReportItem) error {
 		for _, item := range items {
-			if err := csvWriter.Write(usageReportCSVRow(item)); err != nil {
+			if err := csvWriter.Write(s.usageReportCSVRow(item)); err != nil {
 				return err
 			}
 			totals.addUsage(item)
@@ -387,6 +391,7 @@ func (s *Service) usageReportUserItems(ctx context.Context, project console.Proj
 			DiscountPercent: charge.DiscountPercent.String(),
 
 			MinimumStorageBytes: charge.MinimumStorageBytes,
+			Placements:          []storj.PlacementConstraint{},
 
 			MinStorageGBMonth:     byteHoursToGBMonth(charge.Storage),
 			StorageOverageGBMonth: byteHoursToGBMonth(charge.OverageStorage),
@@ -426,6 +431,8 @@ func usageReportItems(project console.ProjectWithOwner, since time.Time, charges
 			DiscountPercent: charge.DiscountPercent.String(),
 
 			MinimumStorageBytes: charge.MinimumStorageBytes,
+			// placements is never null, so that clients don't have to handle it.
+			Placements: append([]storj.PlacementConstraint{}, charge.Placements...),
 
 			StorageGBMonth:       byteHoursToGBMonth(charge.Storage),
 			EgressGB:             float64(charge.Egress) / gb,
@@ -487,7 +494,7 @@ func byteHoursToGBMonth(byteHours float64) float64 {
 
 // usageReportCSVHeader is the header of the CSV file of a usage report.
 var usageReportCSVHeader = []string{
-	"email", "project_name", "public_id", "month", "tier",
+	"email", "project_name", "public_id", "month", "tier", "placements",
 	"storage_gb_month", "egress_gb", "segment_month", "min_file_size_gb_month", "min_retention_gb_month",
 	"min_storage_gb_month", "storage_overage_gb_month",
 	"storage price", "egress price", "segment price", "min_file_size price", "min_retention price",
@@ -496,7 +503,7 @@ var usageReportCSVHeader = []string{
 }
 
 // usageReportCSVRow returns the CSV row of a usage report item.
-func usageReportCSVRow(item UsageReportItem) []string {
+func (s *Service) usageReportCSVRow(item UsageReportItem) []string {
 	// The items of the adjustments of the products with a minimum storage have no project.
 	publicID := ""
 	if !item.ProjectID.IsZero() {
@@ -504,8 +511,23 @@ func usageReportCSVRow(item UsageReportItem) []string {
 	}
 	row := []string{
 		csvText(item.UserEmail), csvText(item.ProjectName), publicID, item.Period, csvText(item.ProductName),
+		csvText(s.usageReportPlacementsText(item.Placements)),
 	}
 	return append(row, usageReportCSVValues(item)...)
+}
+
+// usageReportPlacementsText returns the placements of a usage report item as text, each placement as its
+// name followed by its ID, e.g. "global (0), select (12)", or as its ID alone when it has no name.
+func (s *Service) usageReportPlacementsText(placements []storj.PlacementConstraint) string {
+	texts := make([]string, 0, len(placements))
+	for _, placement := range placements {
+		text := strconv.Itoa(int(placement))
+		if name := s.placement[placement].Name; name != "" {
+			text = name + " (" + text + ")"
+		}
+		texts = append(texts, text)
+	}
+	return strings.Join(texts, ", ")
 }
 
 // csvText returns text so that spreadsheets don't read it as a formula, since emails and project
@@ -523,7 +545,7 @@ func usageReportCSVTotals(totals UsageReportItem) [][]string {
 	totalAmount := make([]string, len(usageReportCSVHeader))
 	totalAmount[0], totalAmount[1] = "Total amount", formatCents(totals.Total.BillableCents)
 	return [][]string{
-		append(make([]string, 5), usageReportCSVValues(totals)...),
+		append(make([]string, 6), usageReportCSVValues(totals)...),
 		totalAmount,
 	}
 }

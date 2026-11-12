@@ -748,8 +748,9 @@ func (accounts *accounts) ProjectProductCharges(ctx context.Context, projectID, 
 func (accounts *accounts) projectProductCharges(ctx context.Context, projectID, projectPublicID uuid.UUID, since, before time.Time, includeBilledRetention bool) (_ map[int32]payments.ProductCharge, err error) {
 	productUsages := make(map[int32]accounting.ProjectUsage)
 	productInfos := make(map[int32]payments.ProductUsagePriceModel)
+	productPlacements := make(map[int32][]storj.PlacementConstraint)
 
-	err = accounts.service.getAndProcessUsages(ctx, projectID, projectPublicID, productUsages, productInfos, since, before, includeBilledRetention)
+	err = accounts.service.getAndProcessUsages(ctx, projectID, projectPublicID, productUsages, productInfos, productPlacements, since, before, includeBilledRetention)
 	if err != nil {
 		return nil, err
 	}
@@ -859,6 +860,8 @@ func (accounts *accounts) projectProductCharges(ctx context.Context, projectID, 
 			StorageMBMonthCents:             price.Storage.IntPart(),
 			SmallObjectFeeMBMonthCents:      smallObjectFeePrice.IntPart(),
 			MinimumRetentionFeeMBMonthCents: minimumRetentionFeePrice.IntPart(),
+
+			Placements: productPlacements[productID],
 		}
 		// The discount of each charge is rounded on its own, as it is for each invoice item.
 		for _, cents := range []int64{
