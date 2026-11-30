@@ -161,6 +161,7 @@ func fromDBXInvoiceLicenseRecord(dbxRecord *dbx.StripecoinpaymentsInvoiceLicense
 		return nil, Error.Wrap(err)
 	}
 
+	// The period is returned in UTC, since billing names the month from it.
 	return &stripe.LicenseRecord{
 		ID:              id,
 		UserID:          userID,
@@ -169,8 +170,8 @@ func fromDBXInvoiceLicenseRecord(dbxRecord *dbx.StripecoinpaymentsInvoiceLicense
 		BilledDays:      dbxRecord.BilledDays,
 		DaysInPeriod:    dbxRecord.DaysInPeriod,
 		UnitAmountCents: dbxRecord.UnitAmountCents,
-		PeriodStart:     dbxRecord.PeriodStart,
-		PeriodEnd:       dbxRecord.PeriodEnd,
+		PeriodStart:     dbxRecord.PeriodStart.UTC(),
+		PeriodEnd:       dbxRecord.PeriodEnd.UTC(),
 		State:           dbxRecord.State,
 	}, nil
 }

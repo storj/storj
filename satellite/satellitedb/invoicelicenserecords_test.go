@@ -113,8 +113,10 @@ func TestInvoiceLicenseRecords(t *testing.T) {
 			require.EqualValues(t, 3, got.Seats)
 			require.Equal(t, 31, got.DaysInPeriod)
 			require.EqualValues(t, 1029, got.UnitAmountCents)
-			require.Equal(t, start, got.PeriodStart.UTC())
-			require.Equal(t, end, got.PeriodEnd.UTC())
+			// The period comes back in UTC whatever the local time zone.
+			require.Equal(t, time.UTC, got.PeriodStart.Location())
+			require.Equal(t, start, got.PeriodStart)
+			require.Equal(t, end, got.PeriodEnd)
 			require.Zero(t, got.State)
 			require.False(t, got.ID.IsZero())
 
