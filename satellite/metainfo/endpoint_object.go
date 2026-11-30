@@ -932,6 +932,11 @@ func (endpoint *Endpoint) GetObject(ctx context.Context, req *pb.ObjectGetReques
 		})
 	}
 	if err != nil {
+		if req.ReportMissingBucket && metabase.ErrObjectNotFound.Has(err) {
+			if err := endpoint.checkBucketExists(ctx, keyInfo.ProjectID, req.Bucket); err != nil {
+				return nil, err
+			}
+		}
 		return nil, endpoint.ConvertMetabaseErr(err)
 	}
 
@@ -1103,6 +1108,11 @@ func (endpoint *Endpoint) DownloadObject(ctx context.Context, req *pb.ObjectDown
 		})
 	}
 	if err != nil {
+		if req.ReportMissingBucket && metabase.ErrObjectNotFound.Has(err) {
+			if err := endpoint.checkBucketExists(ctx, keyInfo.ProjectID, req.Bucket); err != nil {
+				return nil, err
+			}
+		}
 		return nil, endpoint.ConvertMetabaseErr(err)
 	}
 

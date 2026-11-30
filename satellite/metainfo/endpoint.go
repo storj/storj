@@ -24,6 +24,7 @@ import (
 	"storj.io/common/rpc/rpcstatus"
 	"storj.io/common/signing"
 	"storj.io/common/storj"
+	"storj.io/common/uuid"
 	"storj.io/eventkit"
 	"storj.io/storj/satellite/accounting"
 	"storj.io/storj/satellite/attribution"
@@ -556,6 +557,30 @@ func (endpoint *Endpoint) unmarshalSatSegmentID(ctx context.Context, segmentID s
 	}
 
 	return satSegmentID, nil
+}
+
+// errMissingBucket is the class of the errors that report a missing bucket to clients that ask
+// for it with report_missing_bucket.
+var errMissingBucket = errs.Class("bucket not found")
+
+// bucketNotFoundError returns the error that reports bucket as missing. Its status isn't NotFound,
+// which uplink takes for a missing object.
+func bucketNotFoundError(bucket []byte) error {
+	return rpcstatus.Wrap(rpcstatus.BucketNotFound, errMissingBucket.New("%s", bucket))
+}
+
+// checkBucketExists returns bucketNotFoundError if the project has no bucket named bucket. A
+// request that asks with report_missing_bucket calls it when it didn't find an object, which is
+// cheaper than the client asking for the bucket separately.
+func (endpoint *Endpoint) checkBucketExists(ctx context.Context, projectID uuid.UUID, bucket []byte) error {
+	exists, err := endpoint.buckets.HasBucket(ctx, bucket, projectID)
+	if err != nil {
+		return endpoint.ConvertKnownErrWithMessage(err, "unable to check bucket")
+	}
+	if !exists {
+		return bucketNotFoundError(bucket)
+	}
+	return nil
 }
 
 // ConvertMetabaseErr converts known domain errors to appropriate rpc statuses errors.

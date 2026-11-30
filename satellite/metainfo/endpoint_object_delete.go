@@ -127,12 +127,17 @@ func (endpoint *Endpoint) BeginDeleteObject(ctx context.Context, req *pb.ObjectB
 				BucketName: metabase.BucketName(req.Bucket),
 				ObjectKey:  metabase.ObjectKey(req.EncryptedObjectKey),
 			},
-			ProjectPublicID:  keyInfo.ProjectPublicID,
-			Version:          req.ObjectVersion,
-			BypassGovernance: req.BypassGovernanceRetention,
+			ProjectPublicID:     keyInfo.ProjectPublicID,
+			Version:             req.ObjectVersion,
+			BypassGovernance:    req.BypassGovernanceRetention,
+			ReportMissingBucket: req.ReportMissingBucket,
 		})
 	}
 	if err != nil {
+		// A missing bucket is reported to those who ask, who may delete from it, like S3 does.
+		if req.ReportMissingBucket && errMissingBucket.Has(err) {
+			return nil, err
+		}
 		if !canRead && !canList {
 			// No error info is returned if neither Read, nor List permission is granted
 			return &pb.ObjectBeginDeleteResponse{}, nil
@@ -174,6 +179,9 @@ type DeleteCommittedObject struct {
 	ProjectPublicID  uuid.UUID
 	Version          []byte
 	BypassGovernance bool
+
+	// ReportMissingBucket makes a missing bucket an error, rather than a deletion of nothing.
+	ReportMissingBucket bool
 }
 
 // DeleteCommittedObject deletes all the pieces of the storage nodes that belongs
@@ -194,6 +202,9 @@ func (endpoint *Endpoint) DeleteCommittedObject(ctx context.Context, opts Delete
 	bucketData, err := endpoint.buckets.GetBucket(ctx, []byte(opts.BucketName), opts.ProjectID)
 	if err != nil {
 		if buckets.ErrBucketNotFound.Has(err) {
+			if opts.ReportMissingBucket {
+				return nil, bucketNotFoundError([]byte(opts.BucketName))
+			}
 			return nil, nil
 		}
 		return nil, endpoint.ConvertKnownErrWithMessage(err, "unable to get bucket state")
