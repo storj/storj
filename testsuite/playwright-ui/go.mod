@@ -10,7 +10,7 @@ require (
 	github.com/stretchr/testify v1.12.1
 	github.com/zeebo/errs v1.4.0
 	go.uber.org/zap v1.28.0
-	storj.io/common v0.0.0-20261124133153-aa14b91fff09
+	storj.io/common v0.0.0-20261201061427-844160bc3b37
 	storj.io/edge v1.118.0
 	storj.io/storj v1.91.0-alpha.0.20240813103324-76441219aa95
 )

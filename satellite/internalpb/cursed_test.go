@@ -12,6 +12,7 @@ import (
 	"storj.io/common/pb"
 	"storj.io/common/storj"
 	"storj.io/common/testrand"
+	"storj.io/picobuf"
 	"storj.io/storj/satellite/internalpb"
 	"storj.io/uplink/private/metaclient/cursed"
 )
@@ -162,7 +163,7 @@ func requireSameEncoding(t *testing.T, satellite, uplink, empty pb.Message) {
 	require.NoError(t, err)
 	require.Equal(t, satelliteData, uplinkData)
 
-	require.NoError(t, pb.Unmarshal(uplinkData, empty))
+	require.NoError(t, picobuf.Unmarshal(uplinkData, empty))
 	roundtripped, err := pb.Marshal(empty)
 	require.NoError(t, err)
 	require.Equal(t, satelliteData, roundtripped)
