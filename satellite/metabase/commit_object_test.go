@@ -6,19 +6,24 @@ package metabase_test
 import (
 	"fmt"
 	"math"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zeebo/errs"
 
+	"storj.io/common/cfgstruct"
 	"storj.io/common/memory"
 	"storj.io/common/storj"
 	"storj.io/common/testcontext"
 	"storj.io/common/testrand"
+	"storj.io/common/uuid"
 	"storj.io/storj/satellite/metabase"
 	"storj.io/storj/satellite/metabase/metabasetest"
+	"storj.io/storj/satellite/metainfo"
 )
 
 func TestCommitObject_TimestampVersioning(t *testing.T) {
@@ -3152,5 +3157,242 @@ func TestConditionalWrites(t *testing.T) {
 			}.Check(ctx, t, db)
 		})
 
+	})
+}
+
+// TestConditionalRace checks that conditional writes are atomic: operations that race for an
+// object behave as if they ran one at a time, so of those conditional on the same state, only one
+// succeeds, and none succeeds against a state that a concurrent write replaced.
+//
+// Every write waits after reading the object's state, which makes the racing operations overlap.
+func TestConditionalRace(t *testing.T) {
+	const (
+		racers = 6
+		rounds = 8
+	)
+
+	var config metainfo.Config
+	cfgstruct.Bind(pflag.NewFlagSet("", pflag.PanicOnError), &config, cfgstruct.UseTestDefaults())
+
+	metabasetest.RunWithConfig(t, metabase.Config{
+		ApplicationName:            "satellite-metabase-test",
+		MinPartSize:                config.MinPartSize,
+		MaxNumberOfParts:           config.MaxNumberOfParts,
+		TestingAfterPrecommitQuery: func() { time.Sleep(10 * time.Millisecond) },
+	}, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
+		// race runs the operations at once and returns their errors.
+		race := func(ops ...func() error) []error {
+			errs := make([]error, len(ops))
+			// The operations wait for start, so that they run as close together as possible.
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for i, op := range ops {
+				wg.Go(func() {
+					<-start
+					errs[i] = op()
+				})
+			}
+			close(start)
+			wg.Wait()
+			return errs
+		}
+
+		// failedCondition returns whether err is an operation failing its condition, rather than
+		// failing another way.
+		failedCondition := func(err error) bool {
+			return metabase.ErrFailedPrecondition.Has(err) || metabase.ErrMethodNotAllowed.Has(err) || metabase.ErrObjectNotFound.Has(err)
+		}
+
+		// succeeded returns how many of errs are nil, and fails the test for errors other than
+		// failed conditions.
+		succeeded := func(t *testing.T, errs []error) int {
+			var n int
+			for _, err := range errs {
+				if err == nil {
+					n++
+					continue
+				}
+				assert.Truef(t, failedCondition(err), "unexpected error: %v", err)
+			}
+			return n
+		}
+
+		// pendings creates n pending objects at the location of obj, with versions after it.
+		pendings := func(t *testing.T, obj metabase.ObjectStream, n int) []metabase.ObjectStream {
+			streams := make([]metabase.ObjectStream, n)
+			for i := range streams {
+				streams[i] = obj
+				streams[i].Version = obj.Version + metabase.Version(i+1)
+				streams[i].StreamID = testrand.UUID()
+				metabasetest.CreatePendingObject(ctx, t, db, streams[i], 0)
+			}
+			return streams
+		}
+
+		commit := func(stream metabase.ObjectStream, versioned bool, ifNoneMatch []string) func() error {
+			return func() error {
+				_, err := db.CommitObject(ctx, metabase.CommitObject{
+					ObjectStream: stream,
+					Versioned:    versioned,
+					IfNoneMatch:  ifNoneMatch,
+				})
+				return err
+			}
+		}
+
+		commitInline := func(stream metabase.ObjectStream, versioned bool, ifNoneMatch []string) func() error {
+			return func() error {
+				_, err := db.CommitInlineObject(ctx, metabase.CommitInlineObject{
+					ObjectStream: stream,
+					Encryption:   metabasetest.DefaultEncryption,
+					CommitInlineSegment: metabase.CommitInlineSegment{
+						EncryptedKey:      testrand.Bytes(32),
+						EncryptedKeyNonce: testrand.Bytes(32),
+						PlainSize:         16,
+						InlineData:        testrand.Bytes(16),
+					},
+					Versioned:   versioned,
+					IfNoneMatch: ifNoneMatch,
+				})
+				return err
+			}
+		}
+
+		// inlineStreams returns n streams at the location of obj, for inline commits, which like
+		// the satellite's don't choose a version.
+		inlineStreams := func(obj metabase.ObjectStream, n int) []metabase.ObjectStream {
+			streams := make([]metabase.ObjectStream, n)
+			for i := range streams {
+				streams[i] = obj
+				streams[i].Version = 0
+				streams[i].StreamID = testrand.UUID()
+			}
+			return streams
+		}
+
+		latest := func(t *testing.T, loc metabase.ObjectLocation) (metabase.Object, bool) {
+			object, err := db.GetObjectLastCommitted(ctx, metabase.GetObjectLastCommitted{ObjectLocation: loc})
+			if metabase.ErrObjectNotFound.Has(err) {
+				return metabase.Object{}, false
+			}
+			require.NoError(t, err)
+			return object, true
+		}
+
+		run := func(t *testing.T, name string, round func(t *testing.T)) {
+			t.Run(name, func(t *testing.T) {
+				defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+				for range rounds {
+					round(t)
+				}
+			})
+		}
+
+		exactlyOne := func(t *testing.T, errs []error) {
+			assert.Equal(t, 1, succeeded(t, errs), "racing operations that succeeded")
+		}
+
+		for _, versioned := range []bool{false, true} {
+			suffix := " unversioned"
+			if versioned {
+				suffix = " versioned"
+			}
+
+			// Operations conditional on the same state: exactly one succeeds.
+
+			run(t, "CommitObject IfNoneMatch"+suffix, func(t *testing.T) {
+				obj := metabasetest.RandObjectStream()
+				var ops []func() error
+				for _, stream := range pendings(t, obj, racers) {
+					ops = append(ops, commit(stream, versioned, []string{"*"}))
+				}
+				exactlyOne(t, race(ops...))
+			})
+
+			run(t, "CommitInlineObject IfNoneMatch"+suffix, func(t *testing.T) {
+				// There's no row at the location to lock.
+				var ops []func() error
+				for _, stream := range inlineStreams(metabasetest.RandObjectStream(), racers) {
+					ops = append(ops, commitInline(stream, versioned, []string{"*"}))
+				}
+				exactlyOne(t, race(ops...))
+			})
+
+			// Conditional operations against unconditional ones: the result must be one that the
+			// operations would have in some order, one at a time.
+
+			run(t, "CommitInlineObject IfNoneMatch against unconditional CommitInlineObject"+suffix, func(t *testing.T) {
+				// There's no row at the location to lock.
+				streams := inlineStreams(metabasetest.RandObjectStream(), racers)
+				unconditional := streams[0]
+				ops := []func() error{commitInline(unconditional, versioned, nil)}
+				for _, stream := range streams[1:] {
+					ops = append(ops, commitInline(stream, versioned, []string{"*"}))
+				}
+				errs := race(ops...)
+				require.NoError(t, errs[0], "unconditional commit")
+				assert.LessOrEqual(t, succeeded(t, errs[1:]), 1, "conditional commits that succeeded")
+				object, ok := latest(t, unconditional.Location())
+				require.True(t, ok)
+				assert.Equal(t, unconditional.StreamID, object.StreamID, "a conditional commit committed after the unconditional one")
+			})
+
+			run(t, "CommitObject IfNoneMatch against unconditional CommitObject"+suffix, func(t *testing.T) {
+				// There's no committed object at the location, only the pending ones.
+				streams := pendings(t, metabasetest.RandObjectStream(), racers)
+				unconditional := streams[0]
+				ops := []func() error{commit(unconditional, versioned, nil)}
+				for _, stream := range streams[1:] {
+					ops = append(ops, commit(stream, versioned, []string{"*"}))
+				}
+				errs := race(ops...)
+				require.NoError(t, errs[0], "unconditional commit")
+				assert.LessOrEqual(t, succeeded(t, errs[1:]), 1, "conditional commits that succeeded")
+				object, ok := latest(t, unconditional.Location())
+				require.True(t, ok)
+				assert.Equal(t, unconditional.StreamID, object.StreamID, "a conditional commit committed after the unconditional one")
+			})
+
+			run(t, "CommitObject IfNoneMatch against unconditional CommitObject and an upload"+suffix, func(t *testing.T) {
+				// A new upload's pending object becomes the highest version between the commits'
+				// precommit queries, so that they don't lock the same highest row.
+				streams := pendings(t, metabasetest.RandObjectStream(), 2)
+				unconditional, conditional := streams[0], streams[1]
+				errs := make([]error, 2)
+				var wg sync.WaitGroup
+				wg.Go(func() { errs[0] = commit(unconditional, versioned, nil)() })
+				// The unconditional commit waits after its precommit query by now.
+				time.Sleep(3 * time.Millisecond)
+				// The upload's version is far above the others, as a timestamp version would be,
+				// so that it doesn't collide with the versions that the commits take.
+				upload := conditional
+				upload.Version += 1000
+				pendings(t, upload, 1)
+				wg.Go(func() { errs[1] = commit(conditional, versioned, []string{"*"})() })
+				wg.Wait()
+
+				require.NoError(t, errs[0], "unconditional commit")
+				succeeded(t, errs[1:])
+				objects, err := db.TestingAllObjects(ctx)
+				require.NoError(t, err)
+				var committed []uuid.UUID
+				for _, object := range objects {
+					if object.Location() == unconditional.Location() && object.Status != metabase.Pending {
+						committed = append(committed, object.StreamID)
+					}
+				}
+				// The conditional commit either came first, and the unconditional one replaced it
+				// in an unversioned bucket, or failed.
+				if versioned && errs[1] == nil {
+					assert.ElementsMatch(t, []uuid.UUID{conditional.StreamID, unconditional.StreamID}, committed, "committed objects")
+				} else {
+					assert.Equal(t, []uuid.UUID{unconditional.StreamID}, committed, "committed objects")
+				}
+				// Either way, the unconditional commit is the latest.
+				object, ok := latest(t, unconditional.Location())
+				require.True(t, ok)
+				assert.Equal(t, unconditional.StreamID, object.StreamID, "the conditional commit committed after the unconditional one")
+			})
+		}
 	})
 }

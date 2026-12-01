@@ -189,6 +189,7 @@ func commitObject(ctx context.Context, mainAdapter Adapter, opts CommitObject) (
 			},
 			Unversioned:    !opts.Versioned,
 			HighestVisible: opts.IfNoneMatch.All(),
+			Conditional:    opts.IfNoneMatch.All(),
 		}, adapter)
 		if err != nil {
 			return err
@@ -766,11 +767,13 @@ func commitInlineObject(ctx context.Context, mainAdapter Adapter, opts CommitInl
 		replaced = nil
 
 		// TODO: verify that a pending object doesn't exist already.
+		conditional := opts.IfNoneMatch.All()
 		query, err := precommitQuery(ctx, PrecommitQuery{
 			ObjectStream:   opts.ObjectStream,
 			Pending:        false,
 			Unversioned:    !opts.Versioned,
-			HighestVisible: opts.IfNoneMatch.All(),
+			HighestVisible: conditional,
+			Conditional:    conditional,
 		}, adapter)
 		if err != nil {
 			return err

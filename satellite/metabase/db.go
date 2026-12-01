@@ -46,6 +46,9 @@ type Config struct {
 	TestingWrapAdapter       func(Adapter) Adapter
 	// TestingTimestampVersioning uses timestamps for assigning version numbers.
 	TestingTimestampVersioning bool
+	// TestingAfterPrecommitQuery is called after the precommit query of a transaction that writes
+	// to an object's location, which lets tests make concurrent writes overlap.
+	TestingAfterPrecommitQuery func()
 
 	// ProjectToAdapter assigns projects to a metabase backend by its label. A
 	// backend is labeled in the connection string ("label=tidb://...") and

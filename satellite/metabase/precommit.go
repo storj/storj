@@ -56,6 +56,13 @@ type PrecommitQuery struct {
 	FullUnversioned bool
 	// HighestVisible returns the highest committed object or delete marker at the location.
 	HighestVisible bool
+	// AlsoLock are other locations that the transaction writes to, besides the location of
+	// ObjectStream, which are locked with it on databases that lock locations.
+	AlsoLock []ObjectLocation
+	// Conditional is whether the operation is conditional on the object's latest version
+	// (If-Match or If-None-Match), which needs to read the version that's latest when the
+	// operation commits.
+	Conditional bool
 }
 
 // PrecommitInfo is the information necessary for committing objects.
@@ -165,9 +172,17 @@ func (ptx *postgresTransactionAdapter) precommitQuery(ctx context.Context, opts 
 	var info PrecommitInfo
 	info.ObjectStream = opts.ObjectStream
 
-	// database timestamp
+	// database timestamp, after the locations are locked, which makes the following statements read
+	// what the transactions that held the locks before committed. The timestamp is the
+	// transaction's start, which waiting for the locks doesn't change.
 	{
-		err := ptx.tx.QueryRowContext(ctx, "SELECT "+postgresGenerateTimestampVersion).Scan(&info.TimestampVersion)
+		query, args := "SELECT "+postgresGenerateTimestampVersion, []any(nil)
+		if ptx.postgresAdapter.locksLocations() {
+			locs := append([]ObjectLocation{opts.ObjectStream.Location()}, opts.AlsoLock...)
+			from, lockArgs := postgresLockLocationsFrom(locationLockKeys(locs...), opts.Conditional)
+			query, args = query+from, lockArgs
+		}
+		err := ptx.tx.QueryRowContext(ctx, query, args...).Scan(&info.TimestampVersion)
 		if err != nil {
 			return nil, Error.Wrap(err)
 		}
@@ -337,6 +352,9 @@ func (ptx *postgresTransactionAdapter) precommitQuery(ctx context.Context, opts 
 		}
 	}
 
+	if hook := ptx.postgresAdapter.config.TestingAfterPrecommitQuery; hook != nil {
+		hook()
+	}
 	return &info, nil
 }
 
@@ -446,8 +464,16 @@ func (tx *tidbTransactionAdapter) precommitQuery(ctx context.Context, opts Preco
 		}
 	}
 
+	// A conditional operation checks the highest visible version, so for it that's a locking
+	// read, which reads the latest committed row: a plain read would read the transaction's
+	// snapshot, which misses what the transaction that held the lock of the location committed
+	// meanwhile.
 	var queryHighestVisible dx.Query
 	if opts.HighestVisible {
+		lock := ""
+		if opts.Conditional {
+			lock = "FOR UPDATE"
+		}
 		queryHighestVisible = dx.Query{
 			Statement: `
 				SELECT status
@@ -456,7 +482,8 @@ func (tx *tidbTransactionAdapter) precommitQuery(ctx context.Context, opts Preco
 					AND version > 0
 					AND status IN ` + statusesVisible + `
 				ORDER BY version DESC
-				LIMIT 1`,
+				LIMIT 1
+				` + lock,
 			Args: []any{opts.ProjectID, opts.BucketName, opts.ObjectKey},
 			Do:   dx.ScanRowOptional(&info.HighestVisible),
 		}
@@ -521,7 +548,14 @@ func (tx *tidbTransactionAdapter) precommitQuery(ctx context.Context, opts Preco
 		}
 	}
 
+	// Every write locks the location, as the locks of the rows that it reads don't serialize it
+	// with other writes: a new upload's pending object can become the highest version between
+	// the reads of two commits, so that they lock different rows, and two commits to a location
+	// without a committed object lock no row at all.
+	queryLock := tidbLockLocationsQuery(append([]ObjectLocation{opts.ObjectStream.Location()}, opts.AlsoLock...))
+
 	err = dx.Do(ctx, tx.tx,
+		queryLock,
 		queryTimestamp,
 		queryHighest,
 		queryPending,
@@ -535,6 +569,9 @@ func (tx *tidbTransactionAdapter) precommitQuery(ctx context.Context, opts Preco
 
 	if opts.Pending {
 		info.Pending = &pending
+	}
+	if hook := tx.tidbAdapter.config.TestingAfterPrecommitQuery; hook != nil {
+		hook()
 	}
 	return &info, nil
 }

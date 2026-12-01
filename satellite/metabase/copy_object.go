@@ -104,6 +104,11 @@ func (finishCopy FinishCopyObject) NewLocation() ObjectLocation {
 	}
 }
 
+// conditional returns whether the copy is conditional on the destination's latest version.
+func (finishCopy FinishCopyObject) conditional() bool {
+	return finishCopy.IfNoneMatch.All()
+}
+
 // Verify verifies metabase.FinishCopyObject data.
 func (finishCopy FinishCopyObject) Verify() error {
 	if err := finishCopy.ObjectStream.Verify(); err != nil {
@@ -338,7 +343,8 @@ func (db *DB) FinishCopyObject(ctx context.Context, opts FinishCopyObject) (obje
 			ObjectStream:   newObject.ObjectStream,
 			Pending:        false, // the pending object is already created
 			Unversioned:    !opts.NewVersioned,
-			HighestVisible: opts.IfNoneMatch.All(),
+			HighestVisible: opts.conditional(),
+			Conditional:    opts.conditional(),
 		}, adapter)
 		if err != nil {
 			return err
@@ -547,7 +553,12 @@ func (p *PostgresAdapter) insertPendingCopyObject(ctx context.Context, opts Fini
 
 	zombieDeletionDeadline := time.Now().Add(defaultZombieDeletionCopyObjectPeriod)
 
-	row := p.db.QueryRowContext(ctx, `
+	newObject = sourceObject
+
+	// The version is computed from the location's versions, so the insert is ordered with the
+	// other writes to the location.
+	destination := ObjectLocation{ProjectID: opts.ProjectID, BucketName: opts.NewBucket, ObjectKey: opts.NewEncryptedObjectKey}
+	err = p.queryLocked(ctx, destination, opts.conditional(), `
 			INSERT INTO objects (
 				project_id, bucket_name, object_key, version, stream_id,
 				status, expires_at, segment_count,
@@ -569,20 +580,22 @@ func (p *PostgresAdapter) insertPendingCopyObject(ctx context.Context, opts Fini
 			)
 			RETURNING
 				version, created_at`,
-		opts.ProjectID, opts.NewBucket, opts.NewEncryptedObjectKey, opts.NewStreamID,
-		Pending, sourceObject.ExpiresAt, sourceObject.SegmentCount,
-		&sourceObject.Encryption,
-		encryptedUserData.EncryptedMetadata, encryptedUserData.EncryptedMetadataNonce, encryptedUserData.EncryptedMetadataEncryptedKey, encryptedUserData.EncryptedETag,
-		encryptedUserData.Checksum,
-		sourceObject.TotalPlainSize, sourceObject.TotalEncryptedSize, sourceObject.FixedSegmentSize,
-		&zombieDeletionDeadline,
-		lockModeWrapper{retentionMode: &opts.Retention.Mode, legalHold: &opts.LegalHold},
-		timeWrapper{&opts.Retention.RetainUntil},
-	)
-
-	newObject = sourceObject
-
-	err = row.Scan(&newObject.Version, &newObject.CreatedAt)
+		[]any{
+			opts.ProjectID, opts.NewBucket, opts.NewEncryptedObjectKey, opts.NewStreamID,
+			Pending, sourceObject.ExpiresAt, sourceObject.SegmentCount,
+			&sourceObject.Encryption,
+			encryptedUserData.EncryptedMetadata, encryptedUserData.EncryptedMetadataNonce, encryptedUserData.EncryptedMetadataEncryptedKey, encryptedUserData.EncryptedETag,
+			encryptedUserData.Checksum,
+			sourceObject.TotalPlainSize, sourceObject.TotalEncryptedSize, sourceObject.FixedSegmentSize,
+			&zombieDeletionDeadline,
+			lockModeWrapper{retentionMode: &opts.Retention.Mode, legalHold: &opts.LegalHold},
+			timeWrapper{&opts.Retention.RetainUntil},
+		}, func(rows tagsql.Rows) error {
+			if !rows.Next() {
+				return sql.ErrNoRows
+			}
+			return rows.Scan(&newObject.Version, &newObject.CreatedAt)
+		})
 	if err != nil {
 		return Object{}, Error.New("unable to copy object: %w", err)
 	}

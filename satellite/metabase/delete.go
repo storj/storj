@@ -109,8 +109,7 @@ func (p *PostgresAdapter) deleteObjectExactVersion(ctx context.Context, opts Del
 		opts.StreamIDSuffix,
 	}
 
-	err = withRows(
-		p.db.QueryContext(ctx, `
+	err = p.queryLocked(ctx, opts.ObjectLocation, false, `
 			WITH deleted_objects AS (
 				DELETE FROM objects
 				WHERE (project_id, bucket_name, object_key, version) = ($1, $2, $3, $4)
@@ -127,9 +126,7 @@ func (p *PostgresAdapter) deleteObjectExactVersion(ctx context.Context, opts Del
 				WHERE segments.stream_id IN (SELECT deleted_objects.stream_id FROM deleted_objects)
 				RETURNING segments.stream_id
 			)
-			SELECT *, (SELECT COUNT(*) FROM deleted_segments) FROM deleted_objects`,
-			args...),
-	)(func(rows tagsql.Rows) error {
+			SELECT *, (SELECT COUNT(*) FROM deleted_segments) FROM deleted_objects`, args, func(rows tagsql.Rows) error {
 		result.Removed, result.DeletedSegmentCount, err = scanObjectDeletionPostgres(ctx, opts.ObjectLocation, rows)
 		return err
 	})
@@ -156,7 +153,7 @@ func (p *PostgresAdapter) deleteObjectExactVersionUsingObjectLock(ctx context.Co
 		opts.StreamIDSuffix,
 	}
 
-	err = withRows(p.db.QueryContext(ctx, `
+	err = p.queryLocked(ctx, opts.ObjectLocation, false, `
 		WITH objects_to_delete AS (
 			SELECT
 				version, stream_id, created_at, expires_at, status, segment_count,
@@ -195,8 +192,7 @@ func (p *PostgresAdapter) deleteObjectExactVersionUsingObjectLock(ctx context.Co
 			EXISTS(SELECT 1 FROM deleted_objects),
 			(SELECT COUNT(*) FROM deleted_segments)
 		FROM objects_to_delete
-		`, args...,
-	))(func(rows tagsql.Rows) error {
+		`, args, func(rows tagsql.Rows) error {
 		if !rows.Next() {
 			return nil
 		}
@@ -684,8 +680,7 @@ func (p *PostgresAdapter) deleteObjectLastCommittedPlain(ctx context.Context, op
 	defer mon.Task()(&ctx)(&err)
 	// TODO(ver): do we need to pretend here that `expires_at` matters?
 	// TODO(ver): should this report an error when the object doesn't exist?
-	err = withRows(
-		p.db.QueryContext(ctx, `
+	err = p.queryLocked(ctx, opts.ObjectLocation, false, `
 			WITH deleted_objects AS (
 				DELETE FROM objects
 				WHERE
@@ -706,9 +701,7 @@ func (p *PostgresAdapter) deleteObjectLastCommittedPlain(ctx context.Context, op
 				WHERE segments.stream_id IN (SELECT deleted_objects.stream_id FROM deleted_objects)
 				RETURNING segments.stream_id
 			)
-			SELECT *, (SELECT COUNT(*) FROM deleted_segments) FROM deleted_objects`,
-			opts.ProjectID, opts.BucketName, opts.ObjectKey),
-	)(func(rows tagsql.Rows) error {
+			SELECT *, (SELECT COUNT(*) FROM deleted_segments) FROM deleted_objects`, []any{opts.ProjectID, opts.BucketName, opts.ObjectKey}, func(rows tagsql.Rows) error {
 		result.Removed, result.DeletedSegmentCount, err = scanObjectDeletionPostgres(ctx, opts.ObjectLocation, rows)
 		return err
 	})
@@ -724,7 +717,7 @@ func (p *PostgresAdapter) deleteObjectLastCommittedPlainUsingObjectLock(ctx cont
 		object  *Object
 		deleted bool
 	)
-	err = withRows(p.db.QueryContext(ctx, `
+	err = p.queryLocked(ctx, opts.ObjectLocation, false, `
 		WITH objects_to_delete AS (
 			SELECT
 				version, stream_id, created_at, expires_at, status, segment_count,
@@ -765,8 +758,7 @@ func (p *PostgresAdapter) deleteObjectLastCommittedPlainUsingObjectLock(ctx cont
 			EXISTS(SELECT 1 FROM deleted_objects),
 			(SELECT COUNT(*) FROM deleted_segments)
 		FROM objects_to_delete
-		`, opts.ProjectID, opts.BucketName, opts.ObjectKey, opts.ObjectLock.BypassGovernance, now,
-	))(func(rows tagsql.Rows) error {
+		`, []any{opts.ProjectID, opts.BucketName, opts.ObjectKey, opts.ObjectLock.BypassGovernance, now}, func(rows tagsql.Rows) error {
 		if !rows.Next() {
 			return nil
 		}
@@ -1103,7 +1095,14 @@ func (db *DB) DeleteObjectLastCommittedSuspended(ctx context.Context, opts Delet
 
 // DeleteObjectLastCommittedVersioned deletes an object last committed version when opts.Versioned is true.
 func (p *PostgresAdapter) DeleteObjectLastCommittedVersioned(ctx context.Context, opts DeleteObjectLastCommitted, deleterMarkerStreamID uuid.UUID) (result DeleteObjectResult, err error) {
-	row := p.db.QueryRowContext(ctx, `
+	var deleted Object
+	deleted.ProjectID = opts.ProjectID
+	deleted.BucketName = opts.BucketName
+	deleted.ObjectKey = opts.ObjectKey
+	deleted.StreamID = deleterMarkerStreamID
+	deleted.Status = DeleteMarkerVersioned
+
+	err = p.queryLocked(ctx, opts.ObjectLocation, false, `
 			INSERT INTO objects (
 				project_id, bucket_name, object_key, version, stream_id,
 				status,
@@ -1115,16 +1114,12 @@ func (p *PostgresAdapter) DeleteObjectLastCommittedVersioned(ctx context.Context
 				`+statusDeleteMarkerVersioned+`,
 				NULL
 			RETURNING version, created_at
-		`, opts.ProjectID, opts.BucketName, opts.ObjectKey, deleterMarkerStreamID)
-
-	var deleted Object
-	deleted.ProjectID = opts.ProjectID
-	deleted.BucketName = opts.BucketName
-	deleted.ObjectKey = opts.ObjectKey
-	deleted.StreamID = deleterMarkerStreamID
-	deleted.Status = DeleteMarkerVersioned
-
-	err = row.Scan(&deleted.Version, &deleted.CreatedAt)
+		`, []any{opts.ProjectID, opts.BucketName, opts.ObjectKey, deleterMarkerStreamID}, func(rows tagsql.Rows) error {
+		if !rows.Next() {
+			return sql.ErrNoRows
+		}
+		return rows.Scan(&deleted.Version, &deleted.CreatedAt)
+	})
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return DeleteObjectResult{}, ErrObjectNotFound.Wrap(Error.New("object does not exist"))

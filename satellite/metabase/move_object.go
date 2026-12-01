@@ -271,6 +271,8 @@ func (db *DB) FinishMoveObject(ctx context.Context, opts FinishMoveObject) (err 
 			Pending:        false, // the pending object doesn't exist
 			Unversioned:    !opts.NewVersioned,
 			HighestVisible: false,
+			// The move removes the object from its location too.
+			AlsoLock: []ObjectLocation{opts.Location()},
 		}, adapter)
 		if err != nil {
 			return err
