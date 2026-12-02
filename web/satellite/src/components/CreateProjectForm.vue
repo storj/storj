@@ -81,6 +81,20 @@
                 density="comfortable"
                 hide-details
             />
+            <template v-if="passphraseManageMode === 'auto'">
+                <v-checkbox
+                    id="Enable Lexicographic Listings"
+                    v-model="lexicographicListings"
+                    class="mt-2"
+                    density="comfortable"
+                    hide-details
+                    label="Enable lexicographically ordered listings"
+                />
+                <p class="text-body-small text-medium-emphasis mt-1">
+                    Stores object keys without encryption so S3-compatible tools list objects in lexicographical order.
+                    This can't be changed after the project is created.
+                </p>
+            </template>
         </v-alert>
     </v-form>
 </template>
@@ -89,6 +103,7 @@
 import { computed, ref, watch } from 'vue';
 import {
     VAlert,
+    VCheckbox,
     VCol,
     VForm,
     VIcon,
@@ -127,6 +142,7 @@ const notify = useNotify();
 const { isLoading, withLoading } = useLoading();
 
 const satelliteManagedEncryptionEnabled = computed(() => configStore.state.config.satelliteManagedEncryptionEnabled);
+const managedEncryptionPathEncryptionEnabled = computed(() => configStore.state.config.managedEncryptionPathEncryptionEnabled);
 
 const showEncryptionDropdown = computed(() =>
     configStore.isDefaultBrand && satelliteManagedEncryptionEnabled.value && !configStore.state.config.hideProjectEncryptionOptions,
@@ -188,6 +204,7 @@ const formValid = ref(false);
 const name = ref('');
 const description = ref('');
 const passphraseManageMode = ref<ManagePassphraseMode>(satelliteManagedEncryptionEnabled.value ? 'auto' : 'manual');
+const lexicographicListings = ref(!managedEncryptionPathEncryptionEnabled.value);
 const selectedPlacement = ref<number>(allowedPlacements.value[0]?.id ?? 0);
 
 async function submit(): Promise<void> {
@@ -199,7 +216,8 @@ async function submit(): Promise<void> {
             const fields = new ProjectFields(
                 name.value, description.value, usersStore.state.user.id,
                 passphraseManageMode.value === 'auto',
-                placementLockedAtCreation.value ? selectedPlacement.value : 0);
+                placementLockedAtCreation.value ? selectedPlacement.value : 0,
+                passphraseManageMode.value === 'auto' ? !lexicographicListings.value : undefined);
             project = await projectsStore.createProject(fields);
         } catch (error) {
             error.message = `Failed to create project. ${error.message}`;
@@ -220,6 +238,7 @@ function reset(): void {
     name.value = '';
     description.value = '';
     passphraseManageMode.value = satelliteManagedEncryptionEnabled.value ? 'auto' : 'manual';
+    lexicographicListings.value = !managedEncryptionPathEncryptionEnabled.value;
     selectedPlacement.value = allowedPlacements.value[0]?.id ?? 0;
 }
 

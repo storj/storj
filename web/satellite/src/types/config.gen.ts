@@ -61,6 +61,7 @@ export class FrontendConfig {
     maxNameCharacters: number;
     billingInformationTabEnabled: boolean;
     satelliteManagedEncryptionEnabled: boolean;
+    managedEncryptionPathEncryptionEnabled: boolean;
     accessCreationViaAPIEnabled: boolean;
     bucketCreationViaAPIEnabled: boolean;
     hideProjectEncryptionOptions: boolean;
