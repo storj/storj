@@ -160,6 +160,10 @@ func (t *TiDBAdapter) GetObjectExactVersion(ctx context.Context, opts GetObjectE
 // an object information for last committed version.
 type GetObjectLastCommitted struct {
 	ObjectLocation
+
+	// IncludeDeleteMarker returns the latest version when it is a delete
+	// marker instead of reporting the object as not found.
+	IncludeDeleteMarker bool
 }
 
 // GetObjectLastCommitted returns object information for last committed version.
@@ -209,7 +213,7 @@ func (p *PostgresAdapter) GetObjectLastCommitted(ctx context.Context, opts GetOb
 		timeWrapper{&object.Retention.RetainUntil},
 	)
 
-	if errors.Is(err, sql.ErrNoRows) || object.Status.IsDeleteMarker() {
+	if errors.Is(err, sql.ErrNoRows) || (object.Status.IsDeleteMarker() && !opts.IncludeDeleteMarker) {
 		return Object{}, ErrObjectNotFound.Wrap(Error.Wrap(sql.ErrNoRows))
 	}
 	if err != nil {
@@ -271,7 +275,7 @@ func (t *TiDBAdapter) GetObjectLastCommitted(ctx context.Context, opts GetObject
 		timeWrapper{&object.Retention.RetainUntil},
 	)
 
-	if errors.Is(err, sql.ErrNoRows) || object.Status.IsDeleteMarker() {
+	if errors.Is(err, sql.ErrNoRows) || (object.Status.IsDeleteMarker() && !opts.IncludeDeleteMarker) {
 		return Object{}, ErrObjectNotFound.Wrap(Error.Wrap(sql.ErrNoRows))
 	}
 	if err != nil {

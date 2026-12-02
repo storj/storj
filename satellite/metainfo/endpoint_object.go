@@ -917,7 +917,8 @@ func (endpoint *Endpoint) GetObject(ctx context.Context, req *pb.ObjectGetReques
 	var mbObject metabase.Object
 	if len(req.ObjectVersion) == 0 {
 		mbObject, err = endpoint.metabase.GetObjectLastCommitted(ctx, metabase.GetObjectLastCommitted{
-			ObjectLocation: objectLocation,
+			ObjectLocation:      objectLocation,
+			IncludeDeleteMarker: req.IncludeDeleteMarker,
 		})
 	} else {
 		var sv metabase.StreamVersionID
@@ -935,7 +936,7 @@ func (endpoint *Endpoint) GetObject(ctx context.Context, req *pb.ObjectGetReques
 		return nil, endpoint.ConvertMetabaseErr(err)
 	}
 
-	if mbObject.Status.IsDeleteMarker() {
+	if mbObject.Status.IsDeleteMarker() && !req.IncludeDeleteMarker {
 		return nil, rpcstatus.Error(rpcstatus.MethodNotAllowed, methodNotAllowedErrMsg)
 	}
 
