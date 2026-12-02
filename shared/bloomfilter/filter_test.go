@@ -4,6 +4,7 @@
 package bloomfilter_test
 
 import (
+	"bytes"
 	"flag"
 	"sort"
 	"testing"
@@ -108,6 +109,12 @@ func TestGolden(t *testing.T) {
 	}
 
 	require.Equal(t, expected, filter.Bytes())
+
+	var buf bytes.Buffer
+	n, err := filter.WriteTo(&buf)
+	require.NoError(t, err)
+	require.Equal(t, filter.Size(), n)
+	require.Equal(t, expected, buf.Bytes())
 }
 
 var approximateFalsePositives = flag.Bool("approximate-false-positive-rate", false, "")

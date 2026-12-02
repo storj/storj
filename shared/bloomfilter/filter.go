@@ -6,6 +6,7 @@ package bloomfilter
 
 import (
 	"encoding/binary"
+	"io"
 	"math"
 	"math/bits"
 	"math/rand"
@@ -174,20 +175,31 @@ func (filter *Filter) FillRate() float64 {
 	return float64(filled) / float64(uint64(len(filter.table))*8)
 }
 
+// header returns the version, seed, and hash count that precede the table in
+// the encoding.
+func (filter *Filter) header() [3]byte {
+	return [3]byte{version1, filter.seed, filter.hashCount}
+}
+
 // Bytes encodes the filter into a sequence of bytes that can be transferred on network.
 func (filter *Filter) Bytes() []byte {
-	bytes := make([]byte, 1+1+1+len(filter.table))
-	bytes[0] = version1
-	bytes[1] = filter.seed
-	bytes[2] = filter.hashCount
-	copy(bytes[3:], filter.table)
-	return bytes
+	header := filter.header()
+	return append(header[:], filter.table...)
+}
+
+// WriteTo writes the encoding of Bytes to w without copying the table.
+func (filter *Filter) WriteTo(w io.Writer) (int64, error) {
+	header := filter.header()
+	if _, err := w.Write(header[:]); err != nil {
+		return 0, err
+	}
+	n, err := w.Write(filter.table)
+	return int64(len(header) + n), err
 }
 
 // Size returns the size of Bytes call.
 func (filter *Filter) Size() int64 {
-	// the first three bytes represent the version, seed, and hash count
-	return int64(1 + 1 + 1 + len(filter.table))
+	return int64(len(filter.header()) + len(filter.table))
 }
 
 // OptimalParameters returns the optimal parameters for the given expected

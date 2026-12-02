@@ -6,13 +6,14 @@ package bloomfilter
 import (
 	"archive/zip"
 	"context"
+	"io"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/zeebo/errs"
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/encoding/protowire"
 
 	"storj.io/common/pb"
 	"storj.io/common/storj"
@@ -115,17 +116,10 @@ func (bfu *Upload) UploadBloomFilters(ctx context.Context, creationDate time.Tim
 		limiter = sync2.NewLimiter(l)
 	}
 
-	batches := sync.Pool{
-		New: func() any {
-			s := make([]internalpb.RetainInfo, 0, bfu.config.ZipBatchSize)
-			return &s
-		},
-	}
-
 	rangeCtx, rangeCancel := context.WithCancelCause(ctx)
 	defer rangeCancel(nil)
 
-	infos := batches.Get().(*[]internalpb.RetainInfo)
+	infos := make([]packEntry, 0, bfu.config.ZipBatchSize)
 	batchNumber := 0
 	retainInfos.Range(func(nodeID storj.NodeID, info *RetainInfo) bool {
 		if rerr := rangeCtx.Err(); rerr != nil {
@@ -133,28 +127,16 @@ func (bfu *Upload) UploadBloomFilters(ctx context.Context, creationDate time.Tim
 			return false
 		}
 
-		*infos = append(*infos, internalpb.RetainInfo{
-			Filter: info.Filter.Bytes(),
-			// because bloom filters should be created from immutable database
-			// snapshot we are using latest segment creation date
-			CreationDate:  creationDate,
-			PieceCount:    int64(info.Count),
-			StorageNodeId: nodeID,
-		})
+		infos = append(infos, packEntry{nodeID: nodeID, info: info})
 
-		if len(*infos) == bfu.config.ZipBatchSize {
+		if len(infos) == bfu.config.ZipBatchSize {
 			bNum := batchNumber
 			batchNumber++
 
 			batch := infos
-			infos = batches.Get().(*[]internalpb.RetainInfo)
-			*infos = (*infos)[:0]
+			infos = make([]packEntry, 0, bfu.config.ZipBatchSize)
 			return limiter.Go(rangeCtx, func() {
-				defer func() {
-					batches.Put(batch)
-				}()
-
-				err := bfu.uploadPack(rangeCtx, project, prefix, shard, bNum, expirationTime, *batch)
+				err := bfu.uploadPack(rangeCtx, project, prefix, shard, bNum, creationDate, expirationTime, batch)
 				if err != nil {
 					rangeCancel(err)
 					return
@@ -171,7 +153,7 @@ func (bfu *Upload) UploadBloomFilters(ctx context.Context, creationDate time.Tim
 	}
 
 	// upload rest of infos if any
-	if err := bfu.uploadPack(ctx, project, prefix, shard, batchNumber, expirationTime, *infos); err != nil {
+	if err := bfu.uploadPack(ctx, project, prefix, shard, batchNumber, creationDate, expirationTime, infos); err != nil {
 		return err
 	}
 
@@ -191,8 +173,14 @@ func (bfu *Upload) UploadBloomFilters(ctx context.Context, creationDate time.Tim
 // zipPrefix returns the object name prefix used for a shard's zips.
 func zipPrefix(shard int) string { return "bloomfilters-" + strconv.Itoa(shard) + "-" }
 
+// packEntry is a bloom filter waiting to be packed into a zip.
+type packEntry struct {
+	nodeID storj.NodeID
+	info   *RetainInfo
+}
+
 // uploadPack uploads single zip pack with multiple bloom filters.
-func (bfu *Upload) uploadPack(ctx context.Context, project *uplink.Project, prefix string, shard, batchNumber int, expirationTime time.Time, infos []internalpb.RetainInfo) (err error) {
+func (bfu *Upload) uploadPack(ctx context.Context, project *uplink.Project, prefix string, shard, batchNumber int, creationDate, expirationTime time.Time, infos []packEntry) (err error) {
 	defer mon.Task()(&ctx)(&err)
 
 	if len(infos) == 0 {
@@ -216,27 +204,48 @@ func (bfu *Upload) uploadPack(ctx context.Context, project *uplink.Project, pref
 		}
 	}()
 
-	for _, info := range infos {
-		retainInfoBytes, err := pb.Marshal(&info)
+	for _, entry := range infos {
+		writer, err := zipWriter.Create(entry.nodeID.String())
 		if err != nil {
 			return err
 		}
 
-		writer, err := zipWriter.Create(info.StorageNodeId.String())
-		if err != nil {
+		if err := writeRetainInfo(writer, creationDate, entry.nodeID, entry.info); err != nil {
 			return err
-		}
-
-		write, err := writer.Write(retainInfoBytes)
-		if err != nil {
-			return err
-		}
-		if len(retainInfoBytes) != write {
-			return errs.New("not whole bloom filter was written")
 		}
 	}
 
 	return nil
+}
+
+// retainInfoFilterField is the field number of filter in
+// satellite/internalpb/gc.proto RetainInfo.
+const retainInfoFilterField = 2
+
+// writeRetainInfo writes info as an encoded internalpb.RetainInfo, streaming
+// the filter from its table. Copying it through Filter.Bytes and pb.Marshal
+// made two short-lived copies of every filter, which let the heap grow to about
+// twice the size of the generation before the garbage collector caught up.
+func writeRetainInfo(w io.Writer, creationDate time.Time, nodeID storj.NodeID, info *RetainInfo) error {
+	// protobuf decoders accept fields in any order, so the filter goes last
+	header, err := pb.Marshal(&internalpb.RetainInfo{
+		// because bloom filters should be created from immutable database
+		// snapshot we are using latest segment creation date
+		CreationDate:  creationDate,
+		PieceCount:    int64(info.Count),
+		StorageNodeId: nodeID,
+	})
+	if err != nil {
+		return err
+	}
+	header = protowire.AppendTag(header, retainInfoFilterField, protowire.BytesType)
+	header = protowire.AppendVarint(header, uint64(info.Filter.Size()))
+
+	if _, err := w.Write(header); err != nil {
+		return err
+	}
+	_, err = info.Filter.WriteTo(w)
+	return err
 }
 
 // cleanup moves this shard's objects from root location to unique prefix. Objects
