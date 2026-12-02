@@ -152,7 +152,7 @@ func (endpoint *Endpoint) BeginDeleteObject(ctx context.Context, req *pb.ObjectB
 			)
 		}
 		if len(deletedObjects) > 0 {
-			object = deletedObjects[0]
+			object = deletedObjectResponse(deletedObjects)
 			if !canGetRetention {
 				object.Retention = nil
 			}
@@ -165,6 +165,22 @@ func (endpoint *Endpoint) BeginDeleteObject(ctx context.Context, req *pb.ObjectB
 	return &pb.ObjectBeginDeleteResponse{
 		Object: object,
 	}, nil
+}
+
+// deletedObjectResponse returns the object that describes the result of a
+// deletion. A deletion in a bucket with suspended versioning removes the
+// unversioned object and creates a delete marker; the response describes the
+// marker, as it is the deletion's visible result. The result lists removed
+// objects before created markers, and deleting an unversioned delete marker
+// again removes it before creating its replacement, so the last marker is the
+// deletion's result.
+func deletedObjectResponse(deletedObjects []*pb.Object) *pb.Object {
+	for i := len(deletedObjects) - 1; i >= 0; i-- {
+		if deletedObjects[i].Status == pb.Object_DELETE_MARKER_UNVERSIONED || deletedObjects[i].Status == pb.Object_DELETE_MARKER_VERSIONED {
+			return deletedObjects[i]
+		}
+	}
+	return deletedObjects[0]
 }
 
 // DeleteCommittedObject contains arguments necessary for deleting a committed version
