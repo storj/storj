@@ -1328,7 +1328,7 @@ identity.key-path: /root/.local/share/storj/identity/satellite/identity.key
 # metainfo.bucket-tagging-enabled: false
 
 # allow object and segment checksums to be set. Disabling it again keeps the checksums that objects already have when they are updated or copied
-# metainfo.checksums-enabled: false
+# metainfo.checksums-enabled: true
 
 # Maximum Database Connection Lifetime, -1ns means the stdlib default
 # metainfo.conn-max-lifetime: 30m0s
