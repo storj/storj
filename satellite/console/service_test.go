@@ -7209,6 +7209,13 @@ func TestSatelliteManagedProject(t *testing.T) {
 		require.NotNil(t, project.PathEncryption)
 		require.True(t, *project.PathEncryption)
 
+		pathEncryptionOff := false
+		_, err = srv.CreateProject(userCtx, console.UpsertProjectInfo{
+			Name:           "Manual Path Enc",
+			PathEncryption: &pathEncryptionOff,
+		})
+		require.True(t, console.ErrValidation.Has(err))
+
 		p1EncPass, p1EncKeyID, err := projectDB.GetEncryptedPassphrase(userCtx, project.ID)
 		require.NoError(t, err)
 		// encryptedPassphrase should be empty because project encryption is not managed by satellite
@@ -7218,6 +7225,7 @@ func TestSatelliteManagedProject(t *testing.T) {
 		config, err := srv.GetProjectConfig(userCtx, project.ID)
 		require.NoError(t, err)
 		require.Empty(t, config.Passphrase)
+		require.True(t, config.EncryptPath)
 
 		pathEncProj, err := srv.CreateProject(userCtx, console.UpsertProjectInfo{
 			Name:             "Path Enc Project",
@@ -7226,6 +7234,23 @@ func TestSatelliteManagedProject(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, pathEncProj.PathEncryption)
 		require.True(t, *pathEncProj.PathEncryption)
+
+		config, err = srv.GetProjectConfig(userCtx, pathEncProj.ID)
+		require.NoError(t, err)
+		require.True(t, config.EncryptPath)
+
+		explicitNoPathEncProj, err := srv.CreateProject(userCtx, console.UpsertProjectInfo{
+			Name:             "No Path Enc Project",
+			ManagePassphrase: true,
+			PathEncryption:   &pathEncryptionOff,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, explicitNoPathEncProj.PathEncryption)
+		require.False(t, *explicitNoPathEncProj.PathEncryption)
+
+		config, err = srv.GetProjectConfig(userCtx, explicitNoPathEncProj.ID)
+		require.NoError(t, err)
+		require.False(t, config.EncryptPath)
 
 		srv.TestToggleManagedEncryptionPathEncryption(false)
 
@@ -7249,6 +7274,21 @@ func TestSatelliteManagedProject(t *testing.T) {
 		config, err = srv.GetProjectConfig(userCtx, project2.ID)
 		require.NoError(t, err)
 		require.Equal(t, string(p2Pass), config.Passphrase)
+		require.False(t, config.EncryptPath)
+
+		pathEncryptionOn := true
+		explicitPathEncProj, err := srv.CreateProject(userCtx, console.UpsertProjectInfo{
+			Name:             "Explicit Path Enc",
+			ManagePassphrase: true,
+			PathEncryption:   &pathEncryptionOn,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, explicitPathEncProj.PathEncryption)
+		require.True(t, *explicitPathEncProj.PathEncryption)
+
+		config, err = srv.GetProjectConfig(userCtx, explicitPathEncProj.ID)
+		require.NoError(t, err)
+		require.True(t, config.EncryptPath)
 
 		key1 := *p2EncKeyID
 		require.Equal(t, sat.Config.KeyManagement.DefaultMasterKey, key1)
@@ -7283,6 +7323,7 @@ func TestSatelliteManagedProject(t *testing.T) {
 		config, err = srv.GetProjectConfig(userCtx, project3.ID)
 		require.NoError(t, err)
 		require.Equal(t, string(p3Pass), config.Passphrase)
+		require.False(t, config.EncryptPath)
 
 		// verify previous project still returns previous default key and passphrase can be decrypted by it
 		p2EncPass, p2EncKeyID, err = projectDB.GetEncryptedPassphrase(userCtx, project2.ID)
