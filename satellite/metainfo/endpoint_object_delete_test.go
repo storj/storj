@@ -1476,6 +1476,27 @@ func TestEndpoint_DeleteObjects(t *testing.T) {
 
 				require.False(t, committedObjectExists(t, suspendedBucketName, obj))
 			})
+
+			t.Run("BeginDeleteObject returns the delete marker", func(t *testing.T) {
+				obj := createCommittedObject(t, suspendedBucketName)
+
+				// The second deletion removes the first unversioned delete marker and creates a
+				// new one, which is also the result's visible object.
+				for range 2 {
+					deleteResp, err := endpoint.BeginDeleteObject(ctx, &pb.BeginDeleteObjectRequest{
+						Header:             apiKeyHeader,
+						Bucket:             []byte(suspendedBucketName),
+						EncryptedObjectKey: obj.key,
+					})
+					require.NoError(t, err)
+
+					markerVersion, markerStatus := getLastCommittedVersionAndStatus(t, suspendedBucketName, obj.key)
+					require.Equal(t, pb.Object_DELETE_MARKER_UNVERSIONED, markerStatus)
+					require.Equal(t, pb.Object_DELETE_MARKER_UNVERSIONED, deleteResp.Object.Status)
+					require.Equal(t, markerVersion, deleteResp.Object.ObjectVersion)
+					require.Equal(t, obj.key, deleteResp.Object.EncryptedObjectKey)
+				}
+			})
 		})
 
 		t.Run("Object Lock", func(t *testing.T) {
