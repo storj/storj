@@ -196,7 +196,7 @@ func TestListVerifySegments(t *testing.T) {
 			for i := 0; i < 5; i++ {
 				// object with inline segment
 				obj.ObjectKey = metabasetest.RandObjectKey()
-				obj.StreamID[obj.StreamID.Size()-1]++
+				obj.StreamID[len(obj.StreamID)-1]++
 				createInlineSegment := func(object metabase.Object, index int) metabase.Segment {
 					err := db.CommitInlineSegment(ctx, metabase.CommitInlineSegment{
 						ObjectStream: obj,
@@ -215,7 +215,7 @@ func TestListVerifySegments(t *testing.T) {
 
 				// object with remote segment
 				obj.ObjectKey = metabasetest.RandObjectKey()
-				obj.StreamID[obj.StreamID.Size()-1]++
+				obj.StreamID[len(obj.StreamID)-1]++
 				metabasetest.CreateObject(ctx, t, db, obj, 1)
 
 				expectedVerifySegments = append(expectedVerifySegments, defaultVerifySegment(ctx, t, db, obj.StreamID, 0))
