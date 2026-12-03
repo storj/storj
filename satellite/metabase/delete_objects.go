@@ -98,17 +98,12 @@ func (db *DB) DeleteObjects(ctx context.Context, opts DeleteObjects) (result Del
 		return DeleteObjectsResult{}, errs.Wrap(err)
 	}
 
-	deletedObjectOffset, deletedSegmentOffset := 0, 0
-
+	// DeleteObjectLastCommitted records the metrics of the latest versions it deletes, so these are
+	// only those of the exact versions deleted.
+	var exactDeletedObjects, exactDeletedSegments int
 	defer func() {
-		var deletedObjects int
-		for _, item := range result.Items {
-			if item.Status == storj.DeleteObjectsStatusOK && item.Removed != nil {
-				deletedObjects++
-			}
-		}
-		mon.Meter("object_delete").Mark(deletedObjects - deletedObjectOffset)
-		mon.Meter("segment_delete").Mark64(result.DeletedSegmentCount - int64(deletedSegmentOffset))
+		mon.Meter("object_delete").Mark(exactDeletedObjects)
+		mon.Meter("segment_delete").Mark(exactDeletedSegments)
 	}()
 
 	adapter := db.ChooseAdapter(opts.ProjectID)
@@ -118,41 +113,18 @@ func (db *DB) DeleteObjects(ctx context.Context, opts DeleteObjects) (result Del
 	for i := 0; i < processedOpts.lastCommittedCount; i++ {
 		resultItem := &processedOpts.results[i]
 
-		deleteOpts := DeleteObjectLastCommitted{
+		var deleteObjectResult DeleteObjectResult
+		deleteObjectResult, err = db.DeleteObjectLastCommitted(ctx, DeleteObjectLastCommitted{
 			ObjectLocation: ObjectLocation{
 				ProjectID:  opts.ProjectID,
 				BucketName: opts.BucketName,
 				ObjectKey:  resultItem.ObjectKey,
 			},
+			Versioned:     opts.Versioned,
+			Suspended:     opts.Suspended,
 			ObjectLock:    opts.ObjectLock,
 			TransmitEvent: opts.TransmitEvent,
-		}
-
-		var deleteObjectResult DeleteObjectResult
-		if opts.Versioned {
-			var deleteMarkerStreamID uuid.UUID
-			deleteMarkerStreamID, err = generateDeleteMarkerStreamID()
-			if err != nil {
-				return result, err
-			}
-			deleteObjectResult, err = adapter.DeleteObjectLastCommittedVersioned(ctx, deleteOpts, deleteMarkerStreamID)
-		} else if opts.Suspended {
-			var deleteMarkerStreamID uuid.UUID
-			deleteMarkerStreamID, err = generateDeleteMarkerStreamID()
-			if err != nil {
-				return result, err
-			}
-			deleteObjectResult, err = db.DeleteObjectLastCommittedSuspended(ctx, deleteOpts, deleteMarkerStreamID)
-			if ErrObjectNotFound.Has(err) {
-				err = nil
-			}
-			// HACKFIX: `DeleteObjectLastCommittedSuspended` internally already submits metrics and we don't want
-			// to send them twice. Ideally the whole switch should be replaced by `db.DeleteObjectLastCommitted`.
-			deletedObjectOffset += len(deleteObjectResult.Removed)
-			deletedSegmentOffset += deleteObjectResult.DeletedSegmentCount
-		} else {
-			deleteObjectResult, err = adapter.DeleteObjectLastCommittedPlain(ctx, deleteOpts)
-		}
+		})
 
 		result.DeletedSegmentCount += int64(deleteObjectResult.DeletedSegmentCount)
 
@@ -194,10 +166,14 @@ func (db *DB) DeleteObjects(ctx context.Context, opts DeleteObjects) (result Del
 		}
 
 		if err != nil {
-			if ErrObjectLock.Has(err) {
+			switch {
+			case ErrObjectLock.Has(err):
 				resultItem.Status = storj.DeleteObjectsStatusLocked
 				err = nil
-			} else {
+			case ErrObjectNotFound.Has(err):
+				// No object was found to delete, which is reported like any missing object.
+				err = nil
+			default:
 				return result, err
 			}
 		}
@@ -240,6 +216,8 @@ func (db *DB) DeleteObjects(ctx context.Context, opts DeleteObjects) (result Del
 		})
 
 		result.DeletedSegmentCount += int64(deleteObjectResult.DeletedSegmentCount)
+		exactDeletedObjects += len(deleteObjectResult.Removed)
+		exactDeletedSegments += deleteObjectResult.DeletedSegmentCount
 
 		if len(deleteObjectResult.Removed) > 0 {
 			resultItem.Status = storj.DeleteObjectsStatusOK

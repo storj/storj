@@ -1059,6 +1059,7 @@ func (db *DB) DeleteObjectLastCommittedSuspended(ctx context.Context, opts Delet
 
 			result.Removed = append(result.Removed, Object(*query.FullUnversioned))
 			result.DeletedSegmentCount = int(query.FullUnversioned.SegmentCount)
+			metrics.DeletedSegmentCount = result.DeletedSegmentCount
 		}
 
 		marker.CreatedAt = time.Now()
