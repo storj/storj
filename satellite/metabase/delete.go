@@ -1011,8 +1011,8 @@ func (t *TiDBAdapter) deleteObjectLastCommittedPlainUsingObjectLock(ctx context.
 	return result, nil
 }
 
-// deleteObjectTransactionAdapter contains the transaction methods that conditional deletes need,
-// besides the ones that commits use.
+// deleteObjectTransactionAdapter contains the transaction methods that deleteObjectLastCommittedInTx
+// needs, besides the ones that commits use.
 type deleteObjectTransactionAdapter interface {
 	// precommitEnqueueDeleteEvents queues the bucket events of a deletion that removed objects
 	// and inserted delete markers. Only TiDB supports bucket events. Like S3, a deletion that
@@ -1134,11 +1134,7 @@ func (db *DB) deleteObjectLastCommittedInTx(ctx context.Context, opts DeleteObje
 			result.Markers = []Object{marker}
 		}
 
-		// TODO: queue the bucket events of unconditional deletions in buckets with versioning
-		// suspended too, which only conditional deletions do here so far.
-		if conditional {
-			adapter.precommitEnqueueDeleteEvents(result.Removed, result.Markers)
-		}
+		adapter.precommitEnqueueDeleteEvents(result.Removed, result.Markers)
 
 		return nil
 	}
@@ -1153,7 +1149,7 @@ func (db *DB) deleteObjectLastCommittedInTx(ctx context.Context, opts DeleteObje
 	err = retryVersionConflict(ctx, func(ctx context.Context) error {
 		return mainAdapter.WithTx(ctx, TransactionOptions{
 			TransactionTag: transactionTag,
-			TransmitEvent:  conditional && opts.TransmitEvent,
+			TransmitEvent:  opts.TransmitEvent,
 		}, txBody)
 	})
 	if err != nil {

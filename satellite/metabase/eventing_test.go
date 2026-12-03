@@ -306,6 +306,29 @@ func TestBucketEventingOutboxWrites(t *testing.T) {
 			require.Equal(t, obj.ObjectKey, events[0].ObjectKey)
 		})
 
+		t.Run("DeleteObjectLastCommittedSuspended", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			obj := metabasetest.RandObjectStream()
+			metabasetest.CreateObject(ctx, t, db, obj, 1)
+
+			result, err := db.DeleteObjectLastCommitted(ctx, metabase.DeleteObjectLastCommitted{
+				ObjectLocation: obj.Location(),
+				Suspended:      true,
+				TransmitEvent:  true,
+			})
+			require.NoError(t, err)
+			require.Len(t, result.Removed, 1)
+			require.Len(t, result.Markers, 1)
+
+			// Like S3, a deletion that adds a delete marker only reports the marker, even when it
+			// also removes the null version.
+			metabasetest.VerifyBucketEvents{Expected: []metabase.BucketEvent{{
+				EventName:    s3event.ObjectRemovedDeleteMarkerCreated.Name(),
+				ObjectStream: result.Markers[0].ObjectStream,
+			}}}.Check(ctx, t, db)
+		})
+
 		for _, tc := range bucketVersionings {
 			t.Run("DeleteObjectLastCommitted IfMatch "+tc.name, func(t *testing.T) {
 				defer metabasetest.DeleteAll{}.Check(ctx, t, db)
