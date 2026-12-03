@@ -1061,6 +1061,50 @@ func (endpoint *Endpoint) checkObjectUploadRate(ctx context.Context, publicID uu
 	return nil
 }
 
+// ifMatchReadPermission adds the permission to read the object at key to actions when a request is
+// conditional on a stream ID. Like S3 for an ETag, a condition on a version needs it.
+func ifMatchReadPermission(actions []VerifyPermission, streamID *storj.StreamID, bucket, key []byte, now time.Time) []VerifyPermission {
+	if streamID == nil || len(*streamID) == 0 {
+		return actions
+	}
+	return append(actions, VerifyPermission{
+		Action: macaroon.Action{
+			Op:            macaroon.ActionRead,
+			Bucket:        bucket,
+			EncryptedPath: key,
+			Time:          now,
+		},
+	})
+}
+
+// ifMatchFromProto returns the condition that a request's If-Match values and stream ID condition
+// make it with. Like IfNoneMatch, IfMatch only supports *. The stream ID is one that the satellite
+// signed, such as one it returned with an object.
+func (endpoint *Endpoint) ifMatchFromProto(ctx context.Context, values []string, streamID *storj.StreamID) (metabase.IfMatch, error) {
+	var ifMatch metabase.IfMatch
+	switch {
+	case len(values) == 0:
+	case len(values) == 1 && values[0] == "*":
+		ifMatch.Exists = true
+	default:
+		return metabase.IfMatch{}, rpcstatus.Error(rpcstatus.Unimplemented, "IfMatch only supports a single value of '*'")
+	}
+	if streamID == nil || len(*streamID) == 0 {
+		return ifMatch, nil
+	}
+	if ifMatch.Exists {
+		return metabase.IfMatch{}, rpcstatus.Error(rpcstatus.InvalidArgument, "A request can't be conditional on both a stream ID and If-Match")
+	}
+	satStreamID, err := endpoint.unmarshalSatStreamID(ctx, *streamID)
+	if err == nil {
+		ifMatch.StreamID, err = uuid.FromBytes(satStreamID.StreamId)
+	}
+	if err != nil || ifMatch.StreamID.IsZero() {
+		return metabase.IfMatch{}, rpcstatus.Error(rpcstatus.InvalidArgument, "The stream ID that the request is conditional on is invalid")
+	}
+	return ifMatch, nil
+}
+
 func (endpoint *Endpoint) validateDeleteObjectsRequestSimple(req *pb.DeleteObjectsRequest) (err error) {
 	bucketNameLen := len(req.Bucket)
 	if bucketNameLen == 0 {

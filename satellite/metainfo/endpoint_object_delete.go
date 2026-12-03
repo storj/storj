@@ -36,6 +36,19 @@ func (endpoint *Endpoint) BeginDeleteObject(ctx context.Context, req *pb.ObjectB
 
 	now := time.Now()
 
+	// Like DeleteObjects, an invalid condition is refused first.
+	ifMatch, err := endpoint.ifMatchFromProto(ctx, req.IfMatch, req.IfMatchStreamId)
+	if err != nil {
+		return nil, err
+	}
+	conditional := !ifMatch.IsZero()
+	if conditional && len(req.ObjectVersion) > 0 {
+		return nil, rpcstatus.Error(rpcstatus.InvalidArgument, "A deletion can't be conditional when it names an object version")
+	}
+	if conditional && req.GetStatus() == int32(metabase.Pending) {
+		return nil, rpcstatus.Error(rpcstatus.InvalidArgument, "A deletion of a pending object can't be conditional")
+	}
+
 	var canRead, canList, canGetRetention bool
 
 	actions := []VerifyPermission{
@@ -54,7 +67,9 @@ func (endpoint *Endpoint) BeginDeleteObject(ctx context.Context, req *pb.ObjectB
 				Time:          now,
 			},
 			ActionPermitted: &canRead,
-			Optional:        true,
+			// Like S3, a condition on a version needs permission to read the object, but
+			// If-Match * doesn't.
+			Optional: ifMatch.StreamID.IsZero(),
 		}, {
 			Action: macaroon.Action{
 				Op:            macaroon.ActionList,
@@ -131,15 +146,18 @@ func (endpoint *Endpoint) BeginDeleteObject(ctx context.Context, req *pb.ObjectB
 			Version:             req.ObjectVersion,
 			BypassGovernance:    req.BypassGovernanceRetention,
 			ReportMissingBucket: req.ReportMissingBucket,
+			IfMatch:             ifMatch,
 		})
 	}
 	if err != nil {
-		// A missing bucket is reported to those who ask, who may delete from it, like S3 does.
-		if req.ReportMissingBucket && errMissingBucket.Has(err) {
+		// A missing bucket is reported to those who ask, who may delete from it, and for
+		// conditional deletions, like S3 does.
+		if (req.ReportMissingBucket || conditional) && errMissingBucket.Has(err) {
 			return nil, err
 		}
-		if !canRead && !canList {
-			// No error info is returned if neither Read, nor List permission is granted
+		// No error info is returned if neither Read nor List permission is granted, unless the
+		// deletion is conditional, which must not report a failed condition as a success.
+		if !conditional && !canRead && !canList {
 			return &pb.ObjectBeginDeleteResponse{}, nil
 		}
 		return nil, endpoint.ConvertMetabaseErr(err)
@@ -198,6 +216,10 @@ type DeleteCommittedObject struct {
 
 	// ReportMissingBucket makes a missing bucket an error, rather than a deletion of nothing.
 	ReportMissingBucket bool
+
+	// IfMatch makes deleting the latest version conditional, like
+	// metabase.DeleteObjectLastCommitted's. Version must be empty with it.
+	IfMatch metabase.IfMatch
 }
 
 // DeleteCommittedObject deletes all the pieces of the storage nodes that belongs
@@ -218,7 +240,7 @@ func (endpoint *Endpoint) DeleteCommittedObject(ctx context.Context, opts Delete
 	bucketData, err := endpoint.buckets.GetBucket(ctx, []byte(opts.BucketName), opts.ProjectID)
 	if err != nil {
 		if buckets.ErrBucketNotFound.Has(err) {
-			if opts.ReportMissingBucket {
+			if opts.ReportMissingBucket || !opts.IfMatch.IsZero() {
 				return nil, bucketNotFoundError([]byte(opts.BucketName))
 			}
 			return nil, nil
@@ -240,6 +262,8 @@ func (endpoint *Endpoint) DeleteCommittedObject(ctx context.Context, opts Delete
 				Enabled:          bucketData.ObjectLock.Enabled,
 				BypassGovernance: opts.BypassGovernance,
 			},
+
+			IfMatch: opts.IfMatch,
 
 			// Check both event types since DeleteObjectLastCommitted can either delete an object
 			// or create a delete marker depending on bucket versioning state.
@@ -354,6 +378,23 @@ func (endpoint *Endpoint) DeleteObjects(ctx context.Context, req *pb.DeleteObjec
 		return nil, err
 	}
 
+	// Like the request's other fields, the conditions are checked before any database or macaroon
+	// work.
+	conditions := make(map[*pb.DeleteObjectsRequestItem]metabase.IfMatch)
+	for _, item := range req.Items {
+		ifMatch, err := endpoint.ifMatchFromProto(ctx, item.IfMatch, item.IfMatchStreamId)
+		if err != nil {
+			return nil, err
+		}
+		if ifMatch.IsZero() {
+			continue
+		}
+		if len(item.ObjectVersion) > 0 {
+			return nil, rpcstatus.Error(rpcstatus.InvalidArgument, "A deletion can't be conditional when it names an object version")
+		}
+		conditions[item] = ifMatch
+	}
+
 	key, keyInfo, err := endpoint.validateBasic(ctx, req.Header, console.RateLimitDelete)
 	if err != nil {
 		return nil, err
@@ -400,6 +441,7 @@ func (endpoint *Endpoint) DeleteObjects(ctx context.Context, req *pb.DeleteObjec
 	}
 
 	allowedObjectKeys := make(map[string]bool, len(req.Items))
+	readableObjectKeys := make(map[string]bool)
 	var numAllowedObjectKeys int
 	for _, item := range req.Items {
 		objectKey := unsafeBytesToString(item.EncryptedObjectKey)
@@ -425,6 +467,28 @@ func (endpoint *Endpoint) DeleteObjects(ctx context.Context, req *pb.DeleteObjec
 
 			if allowed {
 				numAllowedObjectKeys++
+			}
+		}
+
+		// Like S3, a condition on a version needs permission to read the object, but If-Match *
+		// doesn't.
+		if allowed && !conditions[item].StreamID.IsZero() {
+			readable, ok := readableObjectKeys[objectKey]
+			if !ok {
+				readable = key.Check(ctx, keyInfo.Secret, keyInfo.Version, macaroon.Action{
+					Op:            macaroon.ActionRead,
+					Bucket:        req.Bucket,
+					EncryptedPath: item.EncryptedObjectKey,
+					Time:          now,
+				}, endpoint.revocations) == nil
+				readableObjectKeys[objectKey] = readable
+			}
+			if !readable {
+				resp.Items = append(resp.Items, &pb.DeleteObjectsResponseItem{
+					EncryptedObjectKey: item.EncryptedObjectKey,
+					Status:             pb.DeleteObjectsResponseItem_UNAUTHORIZED,
+				})
+				continue
 			}
 		}
 
@@ -459,7 +523,8 @@ func (endpoint *Endpoint) DeleteObjects(ctx context.Context, req *pb.DeleteObjec
 
 		for _, item := range req.Items {
 			objectKey := unsafeBytesToString(item.EncryptedObjectKey)
-			if !allowedObjectKeys[objectKey] {
+			ifMatch := conditions[item]
+			if !allowedObjectKeys[objectKey] || !ifMatch.StreamID.IsZero() && !readableObjectKeys[objectKey] {
 				continue
 			}
 
@@ -469,7 +534,13 @@ func (endpoint *Endpoint) DeleteObjects(ctx context.Context, req *pb.DeleteObjec
 			if len(item.ObjectVersion) != 0 {
 				deleteObjectsItem.StreamVersionID = metabase.StreamVersionID(item.ObjectVersion)
 			}
+			deleteObjectsItem.IfMatch = ifMatch
 			deleteObjectsOpts.Items = append(deleteObjectsOpts.Items, deleteObjectsItem)
+		}
+
+		// Every item may have been refused for a condition on a version without read access.
+		if len(deleteObjectsOpts.Items) == 0 {
+			return resp, nil
 		}
 
 		deleteObjectsResult, err := endpoint.metabase.DeleteObjects(ctx, deleteObjectsOpts)
@@ -540,6 +611,8 @@ func addDeleteObjectsResultToProto(pbResult *pb.DeleteObjectsResponse, metabaseR
 	}
 }
 
+// deduplicateDeleteObjectsItems removes the items of req that repeat another's version. Like S3,
+// the first one is kept, so a condition on a later one is ignored.
 func deduplicateDeleteObjectsItems(req *pb.DeleteObjectsRequest) {
 	slices.SortStableFunc(req.Items, cmpDeleteObjectsRequestItem)
 

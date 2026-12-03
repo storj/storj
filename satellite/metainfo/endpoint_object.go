@@ -329,8 +329,8 @@ func (endpoint *Endpoint) CommitObject(ctx context.Context, req *pb.ObjectCommit
 
 	now := time.Now()
 	var allowDelete, canGetRetention, canGetLegalHold bool
-	keyInfo, err := endpoint.ValidateAuthN(ctx, req.Header, console.RateLimitPutNoError,
-		VerifyPermission{
+	actions := []VerifyPermission{
+		{
 			Action: macaroon.Action{
 				Op:            macaroon.ActionWrite,
 				Bucket:        streamID.Bucket,
@@ -338,7 +338,7 @@ func (endpoint *Endpoint) CommitObject(ctx context.Context, req *pb.ObjectCommit
 				Time:          now,
 			},
 		},
-		VerifyPermission{
+		{
 			Action: macaroon.Action{
 				Op:            macaroon.ActionDelete,
 				Bucket:        streamID.Bucket,
@@ -348,7 +348,7 @@ func (endpoint *Endpoint) CommitObject(ctx context.Context, req *pb.ObjectCommit
 			ActionPermitted: &allowDelete,
 			Optional:        true,
 		},
-		VerifyPermission{
+		{
 			Action: macaroon.Action{
 				Op:            macaroon.ActionGetObjectRetention,
 				Bucket:        streamID.Bucket,
@@ -358,7 +358,7 @@ func (endpoint *Endpoint) CommitObject(ctx context.Context, req *pb.ObjectCommit
 			ActionPermitted: &canGetRetention,
 			Optional:        true,
 		},
-		VerifyPermission{
+		{
 			Action: macaroon.Action{
 				Op:            macaroon.ActionGetObjectLegalHold,
 				Bucket:        streamID.Bucket,
@@ -368,7 +368,9 @@ func (endpoint *Endpoint) CommitObject(ctx context.Context, req *pb.ObjectCommit
 			ActionPermitted: &canGetLegalHold,
 			Optional:        true,
 		},
-	)
+	}
+	actions = ifMatchReadPermission(actions, req.IfMatchStreamId, streamID.Bucket, streamID.EncryptedObjectKey, now)
+	keyInfo, err := endpoint.ValidateAuthN(ctx, req.Header, console.RateLimitPutNoError, actions...)
 	if err != nil {
 		return nil, err
 	}
@@ -414,6 +416,11 @@ func (endpoint *Endpoint) CommitObject(ctx context.Context, req *pb.ObjectCommit
 		expiresAt = &streamID.ExpirationDate
 	}
 
+	ifMatch, err := endpoint.ifMatchFromProto(ctx, req.IfMatch, req.IfMatchStreamId)
+	if err != nil {
+		return nil, err
+	}
+
 	request := metabase.CommitObject{
 		ObjectStream: metabase.ObjectStream{
 			ProjectID:  keyInfo.ProjectID,
@@ -445,6 +452,7 @@ func (endpoint *Endpoint) CommitObject(ctx context.Context, req *pb.ObjectCommit
 		Versioned: streamID.Versioned,
 
 		IfNoneMatch: req.IfNoneMatch,
+		IfMatch:     ifMatch,
 
 		TransmitEvent: endpoint.shouldTransmitEvent(ctx, keyInfo.ProjectID, string(streamID.Bucket), streamID.EncryptedObjectKey, s3event.ObjectCreatedPut.S3Name()),
 	}
@@ -612,6 +620,7 @@ func (endpoint *Endpoint) CommitInlineObject(ctx context.Context, beginObjectReq
 		})
 	}
 
+	actions = ifMatchReadPermission(actions, commitObjectReq.IfMatchStreamId, beginObjectReq.Bucket, beginObjectReq.EncryptedObjectKey, now)
 	keyInfo, err := endpoint.ValidateAuthN(ctx, beginObjectReq.Header, console.RateLimitPut, actions...)
 	if err != nil {
 		return nil, nil, nil, err
@@ -731,6 +740,11 @@ func (endpoint *Endpoint) CommitInlineObject(ctx context.Context, beginObjectReq
 		return nil, nil, nil, endpoint.ConvertKnownErrWithMessage(err, "unable to create stream id")
 	}
 
+	ifMatch, err := endpoint.ifMatchFromProto(ctx, commitObjectReq.IfMatch, commitObjectReq.IfMatchStreamId)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
 	encryptionParameters := storj.EncryptionParameters{
 		CipherSuite: storj.CipherSuite(beginObjectReq.EncryptionParameters.CipherSuite),
 		BlockSize:   int32(beginObjectReq.EncryptionParameters.BlockSize), // TODO check conversion
@@ -784,6 +798,7 @@ func (endpoint *Endpoint) CommitInlineObject(ctx context.Context, beginObjectReq
 		Versioned: bucket.Versioning == buckets.VersioningEnabled,
 
 		IfNoneMatch: commitObjectReq.IfNoneMatch,
+		IfMatch:     ifMatch,
 
 		TransmitEvent: endpoint.shouldTransmitEvent(ctx, keyInfo.ProjectID, string(beginObjectReq.Bucket), beginObjectReq.EncryptedObjectKey, s3event.ObjectCreatedPut.S3Name()),
 	}
@@ -3307,6 +3322,7 @@ func (endpoint *Endpoint) FinishCopyObject(ctx context.Context, req *pb.ObjectFi
 		})
 	}
 
+	actions = ifMatchReadPermission(actions, req.IfMatchStreamId, req.NewBucket, req.NewEncryptedObjectKey, now)
 	keyInfo, err := endpoint.ValidateAuthN(ctx, req.Header, console.RateLimitPut, actions...)
 	if err != nil {
 		return nil, err
@@ -3374,6 +3390,11 @@ func (endpoint *Endpoint) FinishCopyObject(ctx context.Context, req *pb.ObjectFi
 		return nil, rpcstatus.Wrap(rpcstatus.InvalidArgument, err)
 	}
 
+	ifMatch, err := endpoint.ifMatchFromProto(ctx, req.IfMatch, req.IfMatchStreamId)
+	if err != nil {
+		return nil, err
+	}
+
 	object, err := endpoint.metabase.FinishCopyObject(ctx, metabase.FinishCopyObject{
 		ObjectStream: metabase.ObjectStream{
 			ProjectID:  keyInfo.ProjectID,
@@ -3403,6 +3424,7 @@ func (endpoint *Endpoint) FinishCopyObject(ctx context.Context, req *pb.ObjectFi
 		},
 
 		IfNoneMatch: req.IfNoneMatch,
+		IfMatch:     ifMatch,
 
 		TransmitEvent: endpoint.shouldTransmitEvent(ctx, keyInfo.ProjectID, string(req.NewBucket), req.NewEncryptedObjectKey, s3event.ObjectCreatedCopy.S3Name()),
 	})

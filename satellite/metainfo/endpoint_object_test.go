@@ -8469,6 +8469,451 @@ func TestConditionalWrites(t *testing.T) {
 	})
 }
 
+func TestConditionalWritesIfMatchStreamID(t *testing.T) {
+	testplanet.Run(t, testplanet.Config{
+		SatelliteCount: 1,
+		UplinkCount:    1,
+	}, func(t *testing.T, ctx *testcontext.Context, planet *testplanet.Planet) {
+		satellite := planet.Satellites[0]
+		project := planet.Uplinks[0].Projects[0]
+		apiKey := planet.Uplinks[0].APIKey[satellite.ID()]
+		endpoint := satellite.Metainfo.Endpoint
+
+		bucket := testrand.BucketName()
+		_, err := satellite.DB.Buckets().CreateBucket(ctx, buckets.Bucket{
+			Name:       bucket,
+			ProjectID:  project.ID,
+			Versioning: buckets.VersioningEnabled,
+		})
+		require.NoError(t, err)
+
+		header := func(key *macaroon.APIKey) *pb.RequestHeader {
+			return &pb.RequestHeader{ApiKey: key.SerializeRaw()}
+		}
+
+		createObject := func(key string, ifMatchStreamID *storj.StreamID) (*pb.CommitObjectResponse, error) {
+			beginResp, err := endpoint.BeginObject(ctx, &pb.ObjectBeginRequest{
+				Header:             header(apiKey),
+				Bucket:             []byte(bucket),
+				EncryptedObjectKey: []byte(key),
+				EncryptionParameters: &pb.EncryptionParameters{
+					CipherSuite: pb.CipherSuite_ENC_NULL,
+					BlockSize:   256,
+				},
+			})
+			require.NoError(t, err)
+
+			return endpoint.CommitObject(ctx, &pb.CommitObjectRequest{
+				Header:                        header(apiKey),
+				StreamId:                      beginResp.StreamId,
+				EncryptedMetadataNonce:        testrand.Nonce(),
+				EncryptedMetadataEncryptedKey: randomEncryptedKey,
+				IfMatchStreamId:               ifMatchStreamID,
+			})
+		}
+
+		// otherStreamID returns a stream ID that the satellite signed for another object.
+		otherStreamID := func() *storj.StreamID {
+			other, err := createObject(testrand.Path(), nil)
+			require.NoError(t, err)
+			return &other.Object.StreamId
+		}
+
+		t.Run("CommitObject", func(t *testing.T) {
+			key := testrand.Path()
+
+			first, err := createObject(key, nil)
+			require.NoError(t, err)
+
+			_, err = createObject(key, otherStreamID())
+			rpctest.RequireCode(t, err, rpcstatus.FailedPrecondition)
+
+			_, err = createObject(key, &first.Object.StreamId)
+			require.NoError(t, err)
+
+			_, err = createObject(key, &first.Object.StreamId)
+			rpctest.RequireCode(t, err, rpcstatus.FailedPrecondition)
+
+			_, err = createObject(key, &storj.StreamID{1, 2, 3})
+			rpctest.RequireCode(t, err, rpcstatus.InvalidArgument)
+
+			// Like S3, a condition on a version needs permission to read the object, but
+			// If-Match * doesn't.
+			latest, err := createObject(key, nil)
+			require.NoError(t, err)
+			writeOnly, err := apiKey.Restrict(macaroon.Caveat{DisallowReads: true})
+			require.NoError(t, err)
+			encryption := &pb.EncryptionParameters{CipherSuite: pb.CipherSuite_ENC_NULL, BlockSize: 256}
+
+			commit := func(ifMatch []string, ifMatchStreamID *storj.StreamID) error {
+				beginResp, err := endpoint.BeginObject(ctx, &pb.ObjectBeginRequest{
+					Header:               header(writeOnly),
+					Bucket:               []byte(bucket),
+					EncryptedObjectKey:   []byte(key),
+					EncryptionParameters: encryption,
+				})
+				require.NoError(t, err)
+				_, err = endpoint.CommitObject(ctx, &pb.CommitObjectRequest{
+					Header:                        header(writeOnly),
+					StreamId:                      beginResp.StreamId,
+					EncryptedMetadataNonce:        testrand.Nonce(),
+					EncryptedMetadataEncryptedKey: randomEncryptedKey,
+					IfMatch:                       ifMatch,
+					IfMatchStreamId:               ifMatchStreamID,
+				})
+				return err
+			}
+			rpctest.RequireCode(t, commit(nil, &latest.Object.StreamId), rpcstatus.PermissionDenied)
+
+			_, _, _, err = endpoint.CommitInlineObject(ctx, &pb.ObjectBeginRequest{
+				Header:               header(writeOnly),
+				Bucket:               []byte(bucket),
+				EncryptedObjectKey:   []byte(key),
+				EncryptionParameters: encryption,
+			}, &pb.SegmentMakeInlineRequest{
+				Header:              header(writeOnly),
+				Position:            &pb.SegmentPosition{},
+				EncryptedKey:        testrand.Bytes(48),
+				EncryptedKeyNonce:   testrand.Nonce(),
+				PlainSize:           16,
+				EncryptedInlineData: testrand.Bytes(32),
+			}, &pb.ObjectCommitRequest{
+				Header:                        header(writeOnly),
+				EncryptedMetadataNonce:        testrand.Nonce(),
+				EncryptedMetadataEncryptedKey: randomEncryptedKey,
+				IfMatchStreamId:               &latest.Object.StreamId,
+			})
+			rpctest.RequireCode(t, err, rpcstatus.PermissionDenied)
+
+			require.NoError(t, commit([]string{"*"}, nil))
+		})
+
+		t.Run("FinishCopyObject", func(t *testing.T) {
+			srcKey, dstKey := testrand.Path(), testrand.Path()
+
+			src, err := createObject(srcKey, nil)
+			require.NoError(t, err)
+			dst, err := createObject(dstKey, nil)
+			require.NoError(t, err)
+
+			copyObject := func(ifMatchStreamID *storj.StreamID) error {
+				beginResp, err := endpoint.BeginCopyObject(ctx, &pb.ObjectBeginCopyRequest{
+					Header:                header(apiKey),
+					Bucket:                []byte(bucket),
+					EncryptedObjectKey:    []byte(srcKey),
+					NewBucket:             []byte(bucket),
+					NewEncryptedObjectKey: []byte(dstKey),
+				})
+				require.NoError(t, err)
+
+				_, err = endpoint.FinishCopyObject(ctx, &pb.FinishCopyObjectRequest{
+					Header:                header(apiKey),
+					StreamId:              beginResp.StreamId,
+					NewBucket:             []byte(bucket),
+					NewEncryptedObjectKey: []byte(dstKey),
+					NewSegmentKeys:        beginResp.SegmentKeys,
+					IfMatchStreamId:       ifMatchStreamID,
+				})
+				return err
+			}
+
+			rpctest.RequireCode(t, copyObject(&src.Object.StreamId), rpcstatus.FailedPrecondition)
+			require.NoError(t, copyObject(&dst.Object.StreamId))
+		})
+
+		t.Run("BeginDeleteObject", func(t *testing.T) {
+			key := testrand.Path()
+
+			object, err := createObject(key, nil)
+			require.NoError(t, err)
+
+			deleteObject := func(key *macaroon.APIKey, objectKey string, version []byte, ifMatchStreamID *storj.StreamID) (*pb.BeginDeleteObjectResponse, error) {
+				return endpoint.BeginDeleteObject(ctx, &pb.BeginDeleteObjectRequest{
+					Header:             header(key),
+					Bucket:             []byte(bucket),
+					EncryptedObjectKey: []byte(objectKey),
+					ObjectVersion:      version,
+					IfMatchStreamId:    ifMatchStreamID,
+				})
+			}
+
+			_, err = deleteObject(apiKey, key, object.Object.ObjectVersion, &object.Object.StreamId)
+			rpctest.RequireCode(t, err, rpcstatus.InvalidArgument)
+
+			_, err = deleteObject(apiKey, key, nil, otherStreamID())
+			rpctest.RequireCode(t, err, rpcstatus.FailedPrecondition)
+
+			// A condition on a version needs permission to read the object.
+			writeOnly, err := apiKey.Restrict(macaroon.Caveat{DisallowReads: true})
+			require.NoError(t, err)
+			_, err = deleteObject(writeOnly, key, nil, &object.Object.StreamId)
+			rpctest.RequireCode(t, err, rpcstatus.PermissionDenied)
+
+			resp, err := deleteObject(apiKey, key, nil, &object.Object.StreamId)
+			require.NoError(t, err)
+			require.NotNil(t, resp.Object)
+			require.Equal(t, pb.Object_DELETE_MARKER_VERSIONED, resp.Object.Status)
+
+			// The latest version is now a delete marker, which is reported like a missing object.
+			_, err = deleteObject(apiKey, key, nil, &object.Object.StreamId)
+			rpctest.RequireCode(t, err, rpcstatus.NotFound)
+		})
+
+		t.Run("IfMatch *", func(t *testing.T) {
+			key := testrand.Path()
+
+			commitExists := func() error {
+				beginResp, err := endpoint.BeginObject(ctx, &pb.ObjectBeginRequest{
+					Header:             header(apiKey),
+					Bucket:             []byte(bucket),
+					EncryptedObjectKey: []byte(key),
+					EncryptionParameters: &pb.EncryptionParameters{
+						CipherSuite: pb.CipherSuite_ENC_NULL,
+						BlockSize:   256,
+					},
+				})
+				require.NoError(t, err)
+				_, err = endpoint.CommitObject(ctx, &pb.CommitObjectRequest{
+					Header:                        header(apiKey),
+					StreamId:                      beginResp.StreamId,
+					EncryptedMetadataNonce:        testrand.Nonce(),
+					EncryptedMetadataEncryptedKey: randomEncryptedKey,
+					IfMatch:                       []string{"*"},
+				})
+				return err
+			}
+			deleteExists := func(access *macaroon.APIKey) (*pb.BeginDeleteObjectResponse, error) {
+				return endpoint.BeginDeleteObject(ctx, &pb.BeginDeleteObjectRequest{
+					Header:             header(access),
+					Bucket:             []byte(bucket),
+					EncryptedObjectKey: []byte(key),
+					IfMatch:            []string{"*"},
+				})
+			}
+
+			rpctest.RequireCode(t, commitExists(), rpcstatus.NotFound)
+			_, err := deleteExists(apiKey)
+			rpctest.RequireCode(t, err, rpcstatus.NotFound)
+
+			object, err := createObject(key, nil)
+			require.NoError(t, err)
+			require.NoError(t, commitExists())
+
+			resp, err := deleteExists(apiKey)
+			require.NoError(t, err)
+			require.Equal(t, pb.Object_DELETE_MARKER_VERSIONED, resp.Object.Status)
+
+			rpctest.RequireCode(t, commitExists(), rpcstatus.NotFound)
+			_, err = deleteExists(apiKey)
+			rpctest.RequireCode(t, err, rpcstatus.NotFound)
+
+			// Like S3, If-Match * only needs permission to delete, and a failed condition is
+			// reported even without permission to read or list.
+			deleteOnly, err := apiKey.Restrict(macaroon.Caveat{DisallowReads: true, DisallowLists: true})
+			require.NoError(t, err)
+			_, err = createObject(key, nil)
+			require.NoError(t, err)
+			_, err = deleteExists(deleteOnly)
+			require.NoError(t, err)
+			_, err = deleteExists(deleteOnly)
+			rpctest.RequireCode(t, err, rpcstatus.NotFound)
+
+			_, err = endpoint.BeginDeleteObject(ctx, &pb.BeginDeleteObjectRequest{
+				Header:             header(apiKey),
+				Bucket:             []byte(bucket),
+				EncryptedObjectKey: []byte(key),
+				IfMatchStreamId:    &object.Object.StreamId,
+				IfMatch:            []string{"*"},
+			})
+			rpctest.RequireCode(t, err, rpcstatus.InvalidArgument)
+
+			// Like IfNoneMatch, only * is supported.
+			_, err = endpoint.BeginDeleteObject(ctx, &pb.BeginDeleteObjectRequest{
+				Header:             header(apiKey),
+				Bucket:             []byte(bucket),
+				EncryptedObjectKey: []byte(key),
+				IfMatch:            []string{`"etag"`},
+			})
+			rpctest.RequireCode(t, err, rpcstatus.Unimplemented)
+
+			// Like S3, a conditional deletion reports a missing bucket, even without
+			// ReportMissingBucket.
+			_, err = endpoint.BeginDeleteObject(ctx, &pb.BeginDeleteObjectRequest{
+				Header:             header(apiKey),
+				Bucket:             []byte(testrand.BucketName()),
+				EncryptedObjectKey: []byte(key),
+				IfMatch:            []string{"*"},
+			})
+			rpctest.RequireCode(t, err, rpcstatus.BucketNotFound)
+
+			// An unsupported condition is refused first, even in a missing bucket.
+			_, err = endpoint.BeginDeleteObject(ctx, &pb.BeginDeleteObjectRequest{
+				Header:             header(apiKey),
+				Bucket:             []byte(testrand.BucketName()),
+				EncryptedObjectKey: []byte(key),
+				IfMatch:            []string{`"etag"`},
+			})
+			rpctest.RequireCode(t, err, rpcstatus.Unimplemented)
+
+			// The conditions are about the latest committed version, not pending objects.
+			_, err = endpoint.BeginDeleteObject(ctx, &pb.BeginDeleteObjectRequest{
+				Header:             header(apiKey),
+				Bucket:             []byte(bucket),
+				EncryptedObjectKey: []byte(key),
+				Status:             int32(metabase.Pending),
+				IfMatch:            []string{"*"},
+			})
+			rpctest.RequireCode(t, err, rpcstatus.InvalidArgument)
+		})
+
+		t.Run("DeleteObjects", func(t *testing.T) {
+			matchingKey, mismatchingKey := testrand.Path(), testrand.Path()
+
+			matching, err := createObject(matchingKey, nil)
+			require.NoError(t, err)
+			mismatching, err := createObject(mismatchingKey, nil)
+			require.NoError(t, err)
+
+			_, err = endpoint.DeleteObjects(ctx, &pb.DeleteObjectsRequest{
+				Header: header(apiKey),
+				Bucket: []byte(bucket),
+				Items: []*pb.DeleteObjectsRequestItem{{
+					EncryptedObjectKey: []byte(matchingKey),
+					ObjectVersion:      matching.Object.ObjectVersion,
+					IfMatchStreamId:    &matching.Object.StreamId,
+				}},
+			})
+			rpctest.RequireCode(t, err, rpcstatus.InvalidArgument)
+
+			resp, err := endpoint.DeleteObjects(ctx, &pb.DeleteObjectsRequest{
+				Header: header(apiKey),
+				Bucket: []byte(bucket),
+				Items: []*pb.DeleteObjectsRequestItem{
+					{EncryptedObjectKey: []byte(matchingKey), IfMatchStreamId: &matching.Object.StreamId},
+					{EncryptedObjectKey: []byte(mismatchingKey), IfMatchStreamId: otherStreamID()},
+				},
+			})
+			require.NoError(t, err)
+
+			statuses := func(resp *pb.DeleteObjectsResponse) map[string]pb.DeleteObjectsResponseItem_Status {
+				statuses := map[string]pb.DeleteObjectsResponseItem_Status{}
+				for _, item := range resp.Items {
+					statuses[string(item.EncryptedObjectKey)] = item.Status
+				}
+				return statuses
+			}
+			require.Equal(t, map[string]pb.DeleteObjectsResponseItem_Status{
+				matchingKey:    pb.DeleteObjectsResponseItem_OK,
+				mismatchingKey: pb.DeleteObjectsResponseItem_PRECONDITION_FAILED,
+			}, statuses(resp))
+
+			// Like S3, only the first item for an object counts, and a delete marker is reported
+			// like a missing object.
+			resp, err = endpoint.DeleteObjects(ctx, &pb.DeleteObjectsRequest{
+				Header: header(apiKey),
+				Bucket: []byte(bucket),
+				Items: []*pb.DeleteObjectsRequestItem{
+					{EncryptedObjectKey: []byte(mismatchingKey), IfMatchStreamId: otherStreamID()},
+					{EncryptedObjectKey: []byte(mismatchingKey), IfMatchStreamId: &mismatching.Object.StreamId},
+					{EncryptedObjectKey: []byte(matchingKey), IfMatch: []string{"*"}},
+					{EncryptedObjectKey: []byte(matchingKey)},
+				},
+			})
+			require.NoError(t, err)
+			require.Len(t, resp.Items, 2)
+			require.Equal(t, map[string]pb.DeleteObjectsResponseItem_Status{
+				matchingKey:    pb.DeleteObjectsResponseItem_NOT_FOUND,
+				mismatchingKey: pb.DeleteObjectsResponseItem_PRECONDITION_FAILED,
+			}, statuses(resp))
+
+			// The conditions of items don't tell objects apart either: of a condition on another
+			// stream ID and If-Match *, only the first counts, and so does the first of two
+			// differently signed copies of the same stream ID.
+			key := testrand.Path()
+			object, err := createObject(key, nil)
+			require.NoError(t, err)
+
+			resp, err = endpoint.DeleteObjects(ctx, &pb.DeleteObjectsRequest{
+				Header: header(apiKey),
+				Bucket: []byte(bucket),
+				Items: []*pb.DeleteObjectsRequestItem{
+					{EncryptedObjectKey: []byte(key), IfMatchStreamId: otherStreamID()},
+					{EncryptedObjectKey: []byte(key), IfMatch: []string{"*"}},
+				},
+			})
+			require.NoError(t, err)
+			require.Len(t, resp.Items, 1)
+			require.Equal(t, pb.DeleteObjectsResponseItem_PRECONDITION_FAILED, resp.Items[0].Status)
+
+			var satStreamID internalpb.StreamID
+			require.NoError(t, pb.Unmarshal(object.Object.StreamId, &satStreamID))
+			satStreamID.CreationDate = satStreamID.CreationDate.Add(time.Second)
+			signed, err := metainfo.SignStreamID(ctx, signing.SignerFromFullIdentity(satellite.Identity), &satStreamID)
+			require.NoError(t, err)
+			encoded, err := pb.Marshal(signed)
+			require.NoError(t, err)
+			resigned := storj.StreamID(encoded)
+			require.NotEqual(t, object.Object.StreamId, resigned)
+
+			resp, err = endpoint.DeleteObjects(ctx, &pb.DeleteObjectsRequest{
+				Header: header(apiKey),
+				Bucket: []byte(bucket),
+				Items: []*pb.DeleteObjectsRequestItem{
+					{EncryptedObjectKey: []byte(key), IfMatchStreamId: &object.Object.StreamId},
+					{EncryptedObjectKey: []byte(key), IfMatchStreamId: &resigned},
+				},
+			})
+			require.NoError(t, err)
+			require.Len(t, resp.Items, 1)
+			require.Equal(t, pb.DeleteObjectsResponseItem_OK, resp.Items[0].Status)
+
+			// Like S3, a missing bucket is reported, as it is for unconditional items.
+			_, err = endpoint.DeleteObjects(ctx, &pb.DeleteObjectsRequest{
+				Header: header(apiKey),
+				Bucket: []byte(testrand.BucketName()),
+				Items: []*pb.DeleteObjectsRequestItem{
+					{EncryptedObjectKey: []byte(matchingKey), IfMatch: []string{"*"}},
+				},
+			})
+			rpctest.RequireCode(t, err, rpcstatus.BucketNotFound)
+
+			// Like S3, a condition on a version needs permission to read the object, but If-Match *
+			// doesn't, and a failed condition is reported even without permission to read or list.
+			existsKey, missingKey := testrand.Path(), testrand.Path()
+			_, err = createObject(existsKey, nil)
+			require.NoError(t, err)
+			deleteOnly, err := apiKey.Restrict(macaroon.Caveat{DisallowReads: true, DisallowLists: true})
+			require.NoError(t, err)
+			resp, err = endpoint.DeleteObjects(ctx, &pb.DeleteObjectsRequest{
+				Header: header(deleteOnly),
+				Bucket: []byte(bucket),
+				Items: []*pb.DeleteObjectsRequestItem{
+					{EncryptedObjectKey: []byte(mismatchingKey), IfMatchStreamId: &mismatching.Object.StreamId},
+					{EncryptedObjectKey: []byte(existsKey), IfMatch: []string{"*"}},
+					{EncryptedObjectKey: []byte(missingKey), IfMatch: []string{"*"}},
+				},
+			})
+			require.NoError(t, err)
+			require.Equal(t, map[string]pb.DeleteObjectsResponseItem_Status{
+				mismatchingKey: pb.DeleteObjectsResponseItem_UNAUTHORIZED,
+				existsKey:      pb.DeleteObjectsResponseItem_OK,
+				missingKey:     pb.DeleteObjectsResponseItem_NOT_FOUND,
+			}, statuses(resp))
+
+			// Like IfNoneMatch, IfMatch only supports *.
+			_, err = endpoint.DeleteObjects(ctx, &pb.DeleteObjectsRequest{
+				Header: header(apiKey),
+				Bucket: []byte(bucket),
+				Items: []*pb.DeleteObjectsRequestItem{
+					{EncryptedObjectKey: []byte(matchingKey)},
+					{EncryptedObjectKey: []byte(mismatchingKey), IfMatch: []string{`"etag"`}},
+				},
+			})
+			rpctest.RequireCode(t, err, rpcstatus.Unimplemented)
+		})
+	})
+}
+
 func TestListObjects_ArbitraryPrefix(t *testing.T) {
 	testplanet.Run(t, testplanet.Config{
 		SatelliteCount: 1, StorageNodeCount: 0, UplinkCount: 1,
