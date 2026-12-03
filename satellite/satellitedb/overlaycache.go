@@ -280,6 +280,11 @@ func (cache *overlaycache) getOnlineNodesForAuditAndRepair(ctx context.Context, 
 		return nil, err
 	}
 
+	return nodeReputationsFromRows(rows)
+}
+
+// nodeReputationsFromRows converts dbx rows to a map of node reputations.
+func nodeReputationsFromRows(rows []*dbx.Id_Email_LastIpPort_Address_VettedAt_UnknownAuditSuspended_OfflineSuspended_Row) (map[storj.NodeID]*overlay.NodeReputation, error) {
 	nodes := make(map[storj.NodeID]*overlay.NodeReputation, len(rows))
 	for _, row := range rows {
 		id, err := storj.NodeIDFromBytes(row.Id)
@@ -308,42 +313,12 @@ func (cache *overlaycache) getOnlineNodesForAuditAndRepair(ctx context.Context, 
 func (cache *overlaycache) getAllOnlineNodesForRepair(ctx context.Context, onlineWindow time.Duration) (_ map[storj.NodeID]*overlay.NodeReputation, err error) {
 	defer mon.Task()(&ctx)(&err)
 
-	rows, err := cache.db.QueryContext(ctx, cache.db.Rebind(`
-		SELECT id, email, last_ip_port, address,
-		vetted_at, unknown_audit_suspended, offline_suspended
-		FROM nodes
-		WHERE disqualified IS NULL
-			AND exit_finished_at IS NULL
-			AND last_contact_success > ?
-	`), time.Now().Add(-onlineWindow))
+	rows, err := cache.db.All_AllOnlineNodesForRepair(ctx, dbx.Node_LastContactSuccess(time.Now().Add(-onlineWindow)))
 	if err != nil {
 		return nil, err
 	}
-	defer func() { err = errs.Combine(err, rows.Close()) }()
 
-	nodes := make(map[storj.NodeID]*overlay.NodeReputation)
-	for rows.Next() {
-		var node overlay.NodeReputation
-		node.Address = &pb.NodeAddress{}
-
-		var lastIPPort sql.NullString
-
-		err = rows.Scan(
-			&node.ID, &node.Reputation.Email, &lastIPPort,
-			&node.Address.Address,
-			&node.Reputation.VettedAt, &node.Reputation.UnknownAuditSuspended, &node.Reputation.OfflineSuspended,
-		)
-		if err != nil {
-			return nil, err
-		}
-		if lastIPPort.Valid {
-			node.LastIPPort = lastIPPort.String
-		}
-
-		nodes[node.ID] = &node
-	}
-
-	return nodes, Error.Wrap(rows.Err())
+	return nodeReputationsFromRows(rows)
 }
 
 // GetOfflineNodesForEmail gets nodes that we want to send an email to. These are non-disqualified, non-exited nodes where
@@ -862,26 +837,35 @@ func (cache *overlaycache) GetExitingNodes(ctx context.Context) (exitingNodes []
 func (cache *overlaycache) getExitingNodes(ctx context.Context) (exitingNodes []*overlay.ExitStatus, err error) {
 	defer mon.Task()(&ctx)(&err)
 
-	rows, err := cache.db.QueryContext(ctx, cache.db.Rebind(`
-		SELECT id, exit_initiated_at, exit_loop_completed_at, exit_finished_at, exit_success FROM nodes
-		WHERE exit_initiated_at IS NOT NULL
-		AND exit_finished_at IS NULL
-		AND disqualified is NULL
-	`))
+	rows, err := cache.db.All_ExitingNodes(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { err = errs.Combine(err, rows.Close()) }()
 
-	for rows.Next() {
-		var exitingNodeStatus overlay.ExitStatus
-		err = rows.Scan(&exitingNodeStatus.NodeID, &exitingNodeStatus.ExitInitiatedAt, &exitingNodeStatus.ExitLoopCompletedAt, &exitingNodeStatus.ExitFinishedAt, &exitingNodeStatus.ExitSuccess)
+	exitingNodes = make([]*overlay.ExitStatus, 0, len(rows))
+	for _, row := range rows {
+		exitStatus, err := exitStatusFromRow(row)
 		if err != nil {
 			return nil, err
 		}
-		exitingNodes = append(exitingNodes, &exitingNodeStatus)
+		exitingNodes = append(exitingNodes, exitStatus)
 	}
-	return exitingNodes, Error.Wrap(rows.Err())
+	return exitingNodes, nil
+}
+
+// exitStatusFromRow converts a dbx row to overlay.ExitStatus.
+func exitStatusFromRow(row *dbx.Id_ExitInitiatedAt_ExitLoopCompletedAt_ExitFinishedAt_ExitSuccess_Row) (*overlay.ExitStatus, error) {
+	id, err := storj.NodeIDFromBytes(row.Id)
+	if err != nil {
+		return nil, Error.Wrap(err)
+	}
+	return &overlay.ExitStatus{
+		NodeID:              id,
+		ExitInitiatedAt:     row.ExitInitiatedAt,
+		ExitLoopCompletedAt: row.ExitLoopCompletedAt,
+		ExitFinishedAt:      row.ExitFinishedAt,
+		ExitSuccess:         row.ExitSuccess,
+	}, nil
 }
 
 // GetExitStatus returns a node's graceful exit status.
@@ -903,26 +887,15 @@ func (cache *overlaycache) GetExitStatus(ctx context.Context, nodeID storj.NodeI
 func (cache *overlaycache) getExitStatus(ctx context.Context, nodeID storj.NodeID) (_ *overlay.ExitStatus, err error) {
 	defer mon.Task()(&ctx)(&err)
 
-	rows, err := cache.db.QueryContext(ctx, cache.db.Rebind(`
-		SELECT id, exit_initiated_at, exit_loop_completed_at, exit_finished_at, exit_success
-		FROM nodes
-		WHERE id = ?
-	`), nodeID)
-
+	row, err := cache.db.Find_NodeExitStatus(ctx, dbx.Node_Id(nodeID.Bytes()))
 	if err != nil {
 		return nil, Error.Wrap(err)
 	}
-	defer func() { err = errs.Combine(err, rows.Close()) }()
-
-	exitStatus := &overlay.ExitStatus{}
-	if rows.Next() {
-		err = rows.Scan(&exitStatus.NodeID, &exitStatus.ExitInitiatedAt, &exitStatus.ExitLoopCompletedAt, &exitStatus.ExitFinishedAt, &exitStatus.ExitSuccess)
-		if err != nil {
-			return nil, err
-		}
+	if row == nil {
+		return &overlay.ExitStatus{}, nil
 	}
 
-	return exitStatus, Error.Wrap(rows.Err())
+	return exitStatusFromRow(row)
 }
 
 // GetNodesLeftBefore returns the nodes which were disqualified, or finished a graceful exit
@@ -930,21 +903,27 @@ func (cache *overlaycache) getExitStatus(ctx context.Context, nodeID storj.NodeI
 func (cache *overlaycache) GetNodesLeftBefore(ctx context.Context, before time.Time) (nodes storj.NodeIDList, err error) {
 	defer mon.Task()(&ctx)(&err)
 
-	err = withRows(cache.db.QueryContext(ctx, cache.db.Rebind(`
-		SELECT id FROM nodes
-		WHERE disqualified < ?
-			OR exit_finished_at < ?
-	`), before, before))(func(rows tagsql.Rows) error {
-		for rows.Next() {
-			var id storj.NodeID
-			if err := rows.Scan(&id); err != nil {
-				return err
-			}
-			nodes = append(nodes, id)
-		}
-		return nil
-	})
+	rows, err := cache.db.All_NodesLeftBefore(ctx,
+		dbx.Node_Disqualified(before), dbx.Node_ExitFinishedAt(before))
+	if err != nil {
+		return nil, Error.Wrap(err)
+	}
+
+	nodes, err = nodeIDsFromRows(rows)
 	return nodes, Error.Wrap(err)
+}
+
+// nodeIDsFromRows converts dbx id rows to a node ID list.
+func nodeIDsFromRows(rows []*dbx.Id_Row) (storj.NodeIDList, error) {
+	nodes := make(storj.NodeIDList, 0, len(rows))
+	for _, row := range rows {
+		id, err := storj.NodeIDFromBytes(row.Id)
+		if err != nil {
+			return nil, err
+		}
+		nodes = append(nodes, id)
+	}
+	return nodes, nil
 }
 
 // GetGracefulExitCompletedByTimeFrame returns nodes who have completed graceful exit within a time window (time window is around graceful exit completion).
@@ -966,29 +945,14 @@ func (cache *overlaycache) GetGracefulExitCompletedByTimeFrame(ctx context.Conte
 func (cache *overlaycache) getGracefulExitCompletedByTimeFrame(ctx context.Context, begin, end time.Time) (exitedNodes storj.NodeIDList, err error) {
 	defer mon.Task()(&ctx)(&err)
 
-	rows, err := cache.db.QueryContext(ctx, cache.db.Rebind(`
-		SELECT id FROM nodes
-		WHERE exit_initiated_at IS NOT NULL
-			AND exit_finished_at IS NOT NULL
-			AND exit_finished_at >= ?
-			AND exit_finished_at < ?
-	`), begin, end)
+	rows, err := cache.db.All_GracefulExitCompletedByTimeFrame(ctx,
+		dbx.Node_ExitFinishedAt(begin), dbx.Node_ExitFinishedAt(end))
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		err = errs.Combine(err, rows.Close())
-	}()
 
-	for rows.Next() {
-		var id storj.NodeID
-		err = rows.Scan(&id)
-		if err != nil {
-			return nil, err
-		}
-		exitedNodes = append(exitedNodes, id)
-	}
-	return exitedNodes, Error.Wrap(rows.Err())
+	exitedNodes, err = nodeIDsFromRows(rows)
+	return exitedNodes, Error.Wrap(err)
 }
 
 // GetGracefulExitIncompleteByTimeFrame returns nodes who have initiated, but not completed graceful exit within a time window (time window is around graceful exit initiation).
@@ -1010,30 +974,15 @@ func (cache *overlaycache) GetGracefulExitIncompleteByTimeFrame(ctx context.Cont
 func (cache *overlaycache) getGracefulExitIncompleteByTimeFrame(ctx context.Context, begin, end time.Time) (exitingNodes storj.NodeIDList, err error) {
 	defer mon.Task()(&ctx)(&err)
 
-	rows, err := cache.db.QueryContext(ctx, cache.db.Rebind(`
-		SELECT id FROM nodes
-		WHERE exit_initiated_at IS NOT NULL
-			AND exit_finished_at IS NULL
-			AND exit_initiated_at >= ?
-			AND exit_initiated_at < ?
-	`), begin, end)
+	rows, err := cache.db.All_GracefulExitIncompleteByTimeFrame(ctx,
+		dbx.Node_ExitInitiatedAt(begin), dbx.Node_ExitInitiatedAt(end))
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		err = errs.Combine(err, rows.Close())
-	}()
 
 	// TODO return more than just ID
-	for rows.Next() {
-		var id storj.NodeID
-		err = rows.Scan(&id)
-		if err != nil {
-			return nil, err
-		}
-		exitingNodes = append(exitingNodes, id)
-	}
-	return exitingNodes, Error.Wrap(rows.Err())
+	exitingNodes, err = nodeIDsFromRows(rows)
+	return exitingNodes, Error.Wrap(err)
 }
 
 // UpdateExitStatus is used to update a node's graceful exit status.

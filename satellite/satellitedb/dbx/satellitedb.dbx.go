@@ -14806,6 +14806,14 @@ type Id_Email_Row struct {
 	Email string
 }
 
+type Id_ExitInitiatedAt_ExitLoopCompletedAt_ExitFinishedAt_ExitSuccess_Row struct {
+	Id                  []byte
+	ExitInitiatedAt     *time.Time
+	ExitLoopCompletedAt *time.Time
+	ExitFinishedAt      *time.Time
+	ExitSuccess         bool
+}
+
 type Id_LastIpPort_Row struct {
 	Id         []byte
 	LastIpPort *string
@@ -19343,6 +19351,260 @@ func (obj *pgxImpl) All_NodeAccountingInfo(ctx context.Context,
 			for __rows.Next() {
 				row := &Id_CreatedAt_Wallet_Disqualified_Row{}
 				err = __rows.Scan(&row.Id, &row.CreatedAt, &row.Wallet, &row.Disqualified)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
+
+}
+
+func (obj *pgxImpl) All_AllOnlineNodesForRepair(ctx context.Context,
+	node_last_contact_success_greater Node_LastContactSuccess_Field) (
+	rows []*Id_Email_LastIpPort_Address_VettedAt_UnknownAuditSuspended_OfflineSuspended_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT nodes.id, nodes.email, nodes.last_ip_port, nodes.address, nodes.vetted_at, nodes.unknown_audit_suspended, nodes.offline_suspended FROM nodes WHERE nodes.disqualified is NULL AND nodes.exit_finished_at is NULL AND nodes.last_contact_success > ?")
+
+	var __values []any
+	__values = append(__values, node_last_contact_success_greater.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*Id_Email_LastIpPort_Address_VettedAt_UnknownAuditSuspended_OfflineSuspended_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				row := &Id_Email_LastIpPort_Address_VettedAt_UnknownAuditSuspended_OfflineSuspended_Row{}
+				err = __rows.Scan(&row.Id, &row.Email, &row.LastIpPort, &row.Address, &row.VettedAt, &row.UnknownAuditSuspended, &row.OfflineSuspended)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
+
+}
+
+func (obj *pgxImpl) All_ExitingNodes(ctx context.Context) (
+	rows []*Id_ExitInitiatedAt_ExitLoopCompletedAt_ExitFinishedAt_ExitSuccess_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT nodes.id, nodes.exit_initiated_at, nodes.exit_loop_completed_at, nodes.exit_finished_at, nodes.exit_success FROM nodes WHERE nodes.exit_initiated_at is not NULL AND nodes.exit_finished_at is NULL AND nodes.disqualified is NULL")
+
+	var __values []any
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*Id_ExitInitiatedAt_ExitLoopCompletedAt_ExitFinishedAt_ExitSuccess_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				row := &Id_ExitInitiatedAt_ExitLoopCompletedAt_ExitFinishedAt_ExitSuccess_Row{}
+				err = __rows.Scan(&row.Id, &row.ExitInitiatedAt, &row.ExitLoopCompletedAt, &row.ExitFinishedAt, &row.ExitSuccess)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
+
+}
+
+func (obj *pgxImpl) Find_NodeExitStatus(ctx context.Context,
+	node_id Node_Id_Field) (
+	row *Id_ExitInitiatedAt_ExitLoopCompletedAt_ExitFinishedAt_ExitSuccess_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT nodes.id, nodes.exit_initiated_at, nodes.exit_loop_completed_at, nodes.exit_finished_at, nodes.exit_success FROM nodes WHERE nodes.id = ?")
+
+	var __values []any
+	__values = append(__values, node_id.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	row = &Id_ExitInitiatedAt_ExitLoopCompletedAt_ExitFinishedAt_ExitSuccess_Row{}
+	err = obj.queryRowContext(ctx, __stmt, __values...).Scan(&row.Id, &row.ExitInitiatedAt, &row.ExitLoopCompletedAt, &row.ExitFinishedAt, &row.ExitSuccess)
+	if errors.Is(err, sql.ErrNoRows) {
+		return (*Id_ExitInitiatedAt_ExitLoopCompletedAt_ExitFinishedAt_ExitSuccess_Row)(nil), nil
+	}
+	if err != nil {
+		return (*Id_ExitInitiatedAt_ExitLoopCompletedAt_ExitFinishedAt_ExitSuccess_Row)(nil), obj.makeErr(err)
+	}
+	return row, nil
+
+}
+
+func (obj *pgxImpl) All_NodesLeftBefore(ctx context.Context,
+	node_disqualified_less Node_Disqualified_Field,
+	node_exit_finished_at_less Node_ExitFinishedAt_Field) (
+	rows []*Id_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT nodes.id FROM nodes WHERE (nodes.disqualified < ? OR nodes.exit_finished_at < ?)")
+
+	var __values []any
+	__values = append(__values, node_disqualified_less.value(), node_exit_finished_at_less.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*Id_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				row := &Id_Row{}
+				err = __rows.Scan(&row.Id)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
+
+}
+
+func (obj *pgxImpl) All_GracefulExitCompletedByTimeFrame(ctx context.Context,
+	node_exit_finished_at_greater_or_equal Node_ExitFinishedAt_Field,
+	node_exit_finished_at_less Node_ExitFinishedAt_Field) (
+	rows []*Id_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT nodes.id FROM nodes WHERE nodes.exit_initiated_at is not NULL AND nodes.exit_finished_at is not NULL AND nodes.exit_finished_at >= ? AND nodes.exit_finished_at < ?")
+
+	var __values []any
+	__values = append(__values, node_exit_finished_at_greater_or_equal.value(), node_exit_finished_at_less.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*Id_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				row := &Id_Row{}
+				err = __rows.Scan(&row.Id)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
+
+}
+
+func (obj *pgxImpl) All_GracefulExitIncompleteByTimeFrame(ctx context.Context,
+	node_exit_initiated_at_greater_or_equal Node_ExitInitiatedAt_Field,
+	node_exit_initiated_at_less Node_ExitInitiatedAt_Field) (
+	rows []*Id_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT nodes.id FROM nodes WHERE nodes.exit_initiated_at is not NULL AND nodes.exit_finished_at is NULL AND nodes.exit_initiated_at >= ? AND nodes.exit_initiated_at < ?")
+
+	var __values []any
+	__values = append(__values, node_exit_initiated_at_greater_or_equal.value(), node_exit_initiated_at_less.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*Id_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				row := &Id_Row{}
+				err = __rows.Scan(&row.Id)
 				if err != nil {
 					return nil, err
 				}
@@ -32281,6 +32543,260 @@ func (obj *pgxcockroachImpl) All_NodeAccountingInfo(ctx context.Context,
 
 }
 
+func (obj *pgxcockroachImpl) All_AllOnlineNodesForRepair(ctx context.Context,
+	node_last_contact_success_greater Node_LastContactSuccess_Field) (
+	rows []*Id_Email_LastIpPort_Address_VettedAt_UnknownAuditSuspended_OfflineSuspended_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT nodes.id, nodes.email, nodes.last_ip_port, nodes.address, nodes.vetted_at, nodes.unknown_audit_suspended, nodes.offline_suspended FROM nodes WHERE nodes.disqualified is NULL AND nodes.exit_finished_at is NULL AND nodes.last_contact_success > ?")
+
+	var __values []any
+	__values = append(__values, node_last_contact_success_greater.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*Id_Email_LastIpPort_Address_VettedAt_UnknownAuditSuspended_OfflineSuspended_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				row := &Id_Email_LastIpPort_Address_VettedAt_UnknownAuditSuspended_OfflineSuspended_Row{}
+				err = __rows.Scan(&row.Id, &row.Email, &row.LastIpPort, &row.Address, &row.VettedAt, &row.UnknownAuditSuspended, &row.OfflineSuspended)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
+
+}
+
+func (obj *pgxcockroachImpl) All_ExitingNodes(ctx context.Context) (
+	rows []*Id_ExitInitiatedAt_ExitLoopCompletedAt_ExitFinishedAt_ExitSuccess_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT nodes.id, nodes.exit_initiated_at, nodes.exit_loop_completed_at, nodes.exit_finished_at, nodes.exit_success FROM nodes WHERE nodes.exit_initiated_at is not NULL AND nodes.exit_finished_at is NULL AND nodes.disqualified is NULL")
+
+	var __values []any
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*Id_ExitInitiatedAt_ExitLoopCompletedAt_ExitFinishedAt_ExitSuccess_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				row := &Id_ExitInitiatedAt_ExitLoopCompletedAt_ExitFinishedAt_ExitSuccess_Row{}
+				err = __rows.Scan(&row.Id, &row.ExitInitiatedAt, &row.ExitLoopCompletedAt, &row.ExitFinishedAt, &row.ExitSuccess)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
+
+}
+
+func (obj *pgxcockroachImpl) Find_NodeExitStatus(ctx context.Context,
+	node_id Node_Id_Field) (
+	row *Id_ExitInitiatedAt_ExitLoopCompletedAt_ExitFinishedAt_ExitSuccess_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT nodes.id, nodes.exit_initiated_at, nodes.exit_loop_completed_at, nodes.exit_finished_at, nodes.exit_success FROM nodes WHERE nodes.id = ?")
+
+	var __values []any
+	__values = append(__values, node_id.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	row = &Id_ExitInitiatedAt_ExitLoopCompletedAt_ExitFinishedAt_ExitSuccess_Row{}
+	err = obj.queryRowContext(ctx, __stmt, __values...).Scan(&row.Id, &row.ExitInitiatedAt, &row.ExitLoopCompletedAt, &row.ExitFinishedAt, &row.ExitSuccess)
+	if errors.Is(err, sql.ErrNoRows) {
+		return (*Id_ExitInitiatedAt_ExitLoopCompletedAt_ExitFinishedAt_ExitSuccess_Row)(nil), nil
+	}
+	if err != nil {
+		return (*Id_ExitInitiatedAt_ExitLoopCompletedAt_ExitFinishedAt_ExitSuccess_Row)(nil), obj.makeErr(err)
+	}
+	return row, nil
+
+}
+
+func (obj *pgxcockroachImpl) All_NodesLeftBefore(ctx context.Context,
+	node_disqualified_less Node_Disqualified_Field,
+	node_exit_finished_at_less Node_ExitFinishedAt_Field) (
+	rows []*Id_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT nodes.id FROM nodes WHERE (nodes.disqualified < ? OR nodes.exit_finished_at < ?)")
+
+	var __values []any
+	__values = append(__values, node_disqualified_less.value(), node_exit_finished_at_less.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*Id_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				row := &Id_Row{}
+				err = __rows.Scan(&row.Id)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
+
+}
+
+func (obj *pgxcockroachImpl) All_GracefulExitCompletedByTimeFrame(ctx context.Context,
+	node_exit_finished_at_greater_or_equal Node_ExitFinishedAt_Field,
+	node_exit_finished_at_less Node_ExitFinishedAt_Field) (
+	rows []*Id_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT nodes.id FROM nodes WHERE nodes.exit_initiated_at is not NULL AND nodes.exit_finished_at is not NULL AND nodes.exit_finished_at >= ? AND nodes.exit_finished_at < ?")
+
+	var __values []any
+	__values = append(__values, node_exit_finished_at_greater_or_equal.value(), node_exit_finished_at_less.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*Id_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				row := &Id_Row{}
+				err = __rows.Scan(&row.Id)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
+
+}
+
+func (obj *pgxcockroachImpl) All_GracefulExitIncompleteByTimeFrame(ctx context.Context,
+	node_exit_initiated_at_greater_or_equal Node_ExitInitiatedAt_Field,
+	node_exit_initiated_at_less Node_ExitInitiatedAt_Field) (
+	rows []*Id_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT nodes.id FROM nodes WHERE nodes.exit_initiated_at is not NULL AND nodes.exit_finished_at is NULL AND nodes.exit_initiated_at >= ? AND nodes.exit_initiated_at < ?")
+
+	var __values []any
+	__values = append(__values, node_exit_initiated_at_greater_or_equal.value(), node_exit_initiated_at_less.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*Id_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				row := &Id_Row{}
+				err = __rows.Scan(&row.Id)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
+
+}
+
 func (obj *pgxcockroachImpl) Get_Node_By_Id(ctx context.Context,
 	node_id Node_Id_Field) (
 	node *Node, err error) {
@@ -40898,6 +41414,10 @@ type Methods interface {
 		account_freeze_event_user_id AccountFreezeEvent_UserId_Field) (
 		rows []*AccountFreezeEvent, err error)
 
+	All_AllOnlineNodesForRepair(ctx context.Context,
+		node_last_contact_success_greater Node_LastContactSuccess_Field) (
+		rows []*Id_Email_LastIpPort_Address_VettedAt_UnknownAuditSuspended_OfflineSuspended_Row, err error)
+
 	All_AllStoragenodePaystubTotals(ctx context.Context) (
 		rows []*NodeId_SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row, err error)
 
@@ -40964,6 +41484,19 @@ type Methods interface {
 		domain_project_id Domain_ProjectId_Field) (
 		rows []*Subdomain_Row, err error)
 
+	All_ExitingNodes(ctx context.Context) (
+		rows []*Id_ExitInitiatedAt_ExitLoopCompletedAt_ExitFinishedAt_ExitSuccess_Row, err error)
+
+	All_GracefulExitCompletedByTimeFrame(ctx context.Context,
+		node_exit_finished_at_greater_or_equal Node_ExitFinishedAt_Field,
+		node_exit_finished_at_less Node_ExitFinishedAt_Field) (
+		rows []*Id_Row, err error)
+
+	All_GracefulExitIncompleteByTimeFrame(ctx context.Context,
+		node_exit_initiated_at_greater_or_equal Node_ExitInitiatedAt_Field,
+		node_exit_initiated_at_less Node_ExitInitiatedAt_Field) (
+		rows []*Id_Row, err error)
+
 	All_LastIpPortByNodeTagNames(ctx context.Context,
 		node_tags_node_id_in [][]byte,
 		node_tags_name_in []string) (
@@ -40985,6 +41518,11 @@ type Methods interface {
 
 	All_Node_Id_Node_PieceCount_By_Disqualified_Is_Null_And_ExitInitiatedAt_Is_Null_And_ExitFinishedAt_Is_Null(ctx context.Context) (
 		rows []*Id_PieceCount_Row, err error)
+
+	All_NodesLeftBefore(ctx context.Context,
+		node_disqualified_less Node_Disqualified_Field,
+		node_exit_finished_at_less Node_ExitFinishedAt_Field) (
+		rows []*Id_Row, err error)
 
 	All_OnlineNodesForAuditAndRepair(ctx context.Context,
 		node_id_in [][]byte,
@@ -41573,6 +42111,10 @@ type Methods interface {
 	Find_AccountingTimestamps_Value_By_Name(ctx context.Context,
 		accounting_timestamps_name AccountingTimestamps_Name_Field) (
 		row *Value_Row, err error)
+
+	Find_NodeExitStatus(ctx context.Context,
+		node_id Node_Id_Field) (
+		row *Id_ExitInitiatedAt_ExitLoopCompletedAt_ExitFinishedAt_ExitSuccess_Row, err error)
 
 	Find_StoragenodePaystubTotals(ctx context.Context,
 		storagenode_paystub_node_id StoragenodePaystub_NodeId_Field) (

@@ -120,6 +120,54 @@ read all (
 	suffix node_accounting_info
 )
 
+read all (
+	select node.id node.email node.last_ip_port node.address node.vetted_at node.unknown_audit_suspended node.offline_suspended
+	where node.disqualified = null
+	where node.exit_finished_at = null
+	where node.last_contact_success > ?
+	suffix all_online_nodes_for_repair
+)
+
+// nodes that are in the middle of graceful exit.
+read all (
+	select node.id node.exit_initiated_at node.exit_loop_completed_at node.exit_finished_at node.exit_success
+	where node.exit_initiated_at != null
+	where node.exit_finished_at = null
+	where node.disqualified = null
+	suffix exiting_nodes
+)
+
+read scalar (
+	select node.id node.exit_initiated_at node.exit_loop_completed_at node.exit_finished_at node.exit_success
+	where node.id = ?
+	suffix node_exit_status
+)
+
+// nodes that were disqualified or finished graceful exit before a time.
+read all (
+	select node.id
+	where ( node.disqualified < ?, node.exit_finished_at < ? )
+	suffix nodes_left_before
+)
+
+read all (
+	select node.id
+	where node.exit_initiated_at != null
+	where node.exit_finished_at != null
+	where node.exit_finished_at >= ?
+	where node.exit_finished_at < ?
+	suffix graceful_exit_completed_by_time_frame
+)
+
+read all (
+	select node.id
+	where node.exit_initiated_at != null
+	where node.exit_finished_at = null
+	where node.exit_initiated_at >= ?
+	where node.exit_initiated_at < ?
+	suffix graceful_exit_incomplete_by_time_frame
+)
+
 update node ( where node.id = ? )
 update node (
 	where node.id = ?
