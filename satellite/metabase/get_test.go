@@ -511,6 +511,14 @@ func TestGetObjectLastCommitted(t *testing.T) {
 				ErrClass: &metabase.ErrObjectNotFound,
 			}.Check(ctx, t, db)
 
+			metabasetest.GetObjectLastCommitted{
+				Opts: metabase.GetObjectLastCommitted{
+					ObjectLocation:      second.Location(),
+					IncludeDeleteMarker: true,
+				},
+				Result: result.Markers[0],
+			}.Check(ctx, t, db)
+
 			third := obj
 			third.Version = metabase.Version(10)
 			thirdObject := metabasetest.CreateObjectVersioned(ctx, t, db, third, 0)
