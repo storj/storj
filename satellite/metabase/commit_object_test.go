@@ -3023,6 +3023,27 @@ func TestConditionalWrites(t *testing.T) {
 			}.Check(ctx, t, db)
 		})
 
+		t.Run("CommitObject expired", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			// Like for reads, a version that has expired doesn't exist.
+			objStream := metabasetest.RandObjectStream()
+			expiresAt := time.Now().Add(-time.Hour)
+			metabasetest.BeginObjectExactVersion{
+				Opts: metabase.BeginObjectExactVersion{
+					ObjectStream: objStream,
+					Encryption:   metabasetest.DefaultEncryption,
+					ExpiresAt:    &expiresAt,
+				},
+			}.Check(ctx, t, db)
+			metabasetest.CommitObject{
+				Opts: metabase.CommitObject{ObjectStream: objStream, ExpiresAt: &expiresAt, Versioned: true},
+			}.Check(ctx, t, db)
+
+			objStream.Version++
+			createObject(t, objStream, true, []string{"*"}, nil, "")
+		})
+
 		t.Run("DisallowDelete", func(t *testing.T) {
 			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
 

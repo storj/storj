@@ -54,7 +54,8 @@ type PrecommitQuery struct {
 	Unversioned bool
 	// FullUnversioned returns all properties of the unversioned object at the location.
 	FullUnversioned bool
-	// HighestVisible returns the highest committed object or delete marker at the location.
+	// HighestVisible returns the highest committed object or delete marker at the location that
+	// hasn't expired.
 	HighestVisible bool
 	// AlsoLock are other locations that the transaction writes to, besides the location of
 	// ObjectStream, which are locked with it on databases that lock locations.
@@ -290,6 +291,9 @@ func (ptx *postgresTransactionAdapter) precommitQuery(ctx context.Context, opts 
 			WHERE (project_id, bucket_name, object_key) = ($1, $2, $3)
 				AND version > 0
 				AND status IN `+statusesVisible+`
+				-- clock_timestamp rather than now, which is when the transaction began, before it
+				-- waited for the location's lock.
+				AND (expires_at IS NULL OR expires_at > clock_timestamp())
 			ORDER BY version DESC
 			LIMIT 1
 		`, opts.ProjectID, opts.BucketName, opts.ObjectKey).Scan(&info.HighestVisible)
@@ -481,6 +485,7 @@ func (tx *tidbTransactionAdapter) precommitQuery(ctx context.Context, opts Preco
 				WHERE (project_id, bucket_name, object_key) = (?, ?, ?)
 					AND version > 0
 					AND status IN ` + statusesVisible + `
+					AND (expires_at IS NULL OR expires_at > NOW(6))
 				ORDER BY version DESC
 				LIMIT 1
 				` + lock,

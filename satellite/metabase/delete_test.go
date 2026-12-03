@@ -1008,6 +1008,39 @@ func TestDeleteObjectVersioning(t *testing.T) {
 				},
 			}.Check(ctx, t, db)
 		})
+
+		t.Run("delete last expired with suspended", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			// Like for reads, a version that has expired doesn't exist.
+			obj := metabasetest.RandObjectStream()
+			expiresAt := time.Now().Add(-time.Hour)
+			metabasetest.BeginObjectExactVersion{
+				Opts: metabase.BeginObjectExactVersion{
+					ObjectStream: obj,
+					Encryption:   metabasetest.DefaultEncryption,
+					ExpiresAt:    &expiresAt,
+				},
+			}.Check(ctx, t, db)
+			expired := metabasetest.CommitObject{
+				Opts: metabase.CommitObject{ObjectStream: obj, ExpiresAt: &expiresAt},
+			}.Check(ctx, t, db)
+
+			metabasetest.DeleteObjectLastCommitted{
+				Opts: metabase.DeleteObjectLastCommitted{
+					ObjectLocation: obj.Location(),
+					Suspended:      true,
+				},
+				ErrClass: &metabase.ErrObjectNotFound,
+				ErrText:  "unable to delete object",
+			}.Check(ctx, t, db)
+
+			metabasetest.Verify{
+				Objects: []metabase.RawObject{
+					metabase.RawObject(expired),
+				},
+			}.Check(ctx, t, db)
+		})
 	}, metabasetest.WithTimestampVersioning)
 }
 
