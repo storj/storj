@@ -839,3 +839,21 @@ func (i IfNoneMatch) All() bool {
 	}
 	return i[0] == "*"
 }
+
+// IfMatch makes a write conditional on the object's latest version that's committed or a
+// delete marker, which must be committed. With StreamID, it must also be the version with
+// that stream ID. The satellite can't read ETags, so clients check an If-Match ETag themselves
+// and set the stream ID of the version they checked, which, unlike its version number, isn't
+// reused when an object is deleted and written again.
+//
+// A failed condition says what was found instead: ErrObjectNotFound if there's no such version,
+// ErrMethodNotAllowed if it's a delete marker, and ErrFailedPrecondition if it's another version.
+type IfMatch struct {
+	// Exists accepts any committed version, like If-Match: *.
+	Exists bool
+	// StreamID accepts only the version with this stream ID.
+	StreamID uuid.UUID
+}
+
+// IsZero returns whether there's no condition.
+func (i IfMatch) IsZero() bool { return !i.Exists && i.StreamID.IsZero() }

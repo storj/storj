@@ -186,8 +186,9 @@ func TestPrecommitQuery(t *testing.T) {
 					EncryptedETag:                 encryptedUserData.EncryptedETag,
 					Checksum:                      encryptedUserData.Checksum,
 				},
-				Segments:       []metabase.PrecommitSegment{},
-				HighestVisible: metabase.CommittedUnversioned,
+				Segments:               []metabase.PrecommitSegment{},
+				HighestVisible:         metabase.CommittedUnversioned,
+				HighestVisibleStreamID: objectCommitted.StreamID,
 				Unversioned: &metabase.PrecommitUnversionedObject{
 					Version:            objectCommitted.Version,
 					StreamID:           objectCommitted.StreamID,
@@ -223,7 +224,7 @@ func TestPrecommitQuery(t *testing.T) {
 			objCommitted := obj
 			objCommitted.StreamID = testrand.UUID()
 			objCommitted.Version = 20000
-			metabasetest.CreateObjectVersioned(ctx, t, db, objCommitted, 2)
+			objectCommitted := metabasetest.CreateObjectVersioned(ctx, t, db, objCommitted, 2)
 
 			info, err := precommit(metabase.PrecommitQuery{
 				Pending:        true,
@@ -247,9 +248,10 @@ func TestPrecommitQuery(t *testing.T) {
 					EncryptedETag:                 encryptedUserData.EncryptedETag,
 					Checksum:                      encryptedUserData.Checksum,
 				},
-				Segments:       []metabase.PrecommitSegment{},
-				HighestVisible: metabase.CommittedVersioned,
-				Unversioned:    nil,
+				Segments:               []metabase.PrecommitSegment{},
+				HighestVisible:         metabase.CommittedVersioned,
+				HighestVisibleStreamID: objectCommitted.StreamID,
+				Unversioned:            nil,
 			}
 
 			require.EqualExportedValues(t, expect, info)

@@ -93,6 +93,8 @@ type CommitObject struct {
 
 	// IfNoneMatch is an optional field for conditional writes.
 	IfNoneMatch IfNoneMatch
+	// IfMatch makes the write conditional on the object's latest version.
+	IfMatch IfMatch
 
 	// OnReplaced is called after the transaction commits if a previous unversioned
 	// object was overwritten.
@@ -180,6 +182,7 @@ func commitObject(ctx context.Context, mainAdapter Adapter, opts CommitObject) (
 		object = Object{}
 		replaced = nil
 
+		conditional := opts.IfNoneMatch.All() || !opts.IfMatch.IsZero()
 		query, err := precommitQuery(ctx, PrecommitQuery{
 			ObjectStream: opts.ObjectStream,
 			Pending:      true,
@@ -188,8 +191,8 @@ func commitObject(ctx context.Context, mainAdapter Adapter, opts CommitObject) (
 				EncryptedUserData: opts.SetEncryptedMetadata, // we are getting EncryptedUserData from opts
 			},
 			Unversioned:    !opts.Versioned,
-			HighestVisible: opts.IfNoneMatch.All(),
-			Conditional:    opts.IfNoneMatch.All(),
+			HighestVisible: conditional,
+			Conditional:    conditional,
 		}, adapter)
 		if err != nil {
 			return err
@@ -200,6 +203,10 @@ func commitObject(ctx context.Context, mainAdapter Adapter, opts CommitObject) (
 			if query.HighestVisible.IsCommitted() {
 				return ErrFailedPrecondition.New("object already exists")
 			}
+		}
+
+		if err := query.verifyIfMatch(opts.IfMatch); err != nil {
+			return err
 		}
 
 		reusePreviousObject := reusePreviousObject(opts.Versioned, query.Unversioned, query.HighestVersion)
@@ -688,6 +695,8 @@ type CommitInlineObject struct {
 
 	// IfNoneMatch is an optional field for conditional writes.
 	IfNoneMatch IfNoneMatch
+	// IfMatch makes the write conditional on the object's latest version.
+	IfMatch IfMatch
 
 	// OnReplaced is called after the transaction commits if a previous unversioned
 	// object was overwritten.
@@ -767,7 +776,7 @@ func commitInlineObject(ctx context.Context, mainAdapter Adapter, opts CommitInl
 		replaced = nil
 
 		// TODO: verify that a pending object doesn't exist already.
-		conditional := opts.IfNoneMatch.All()
+		conditional := opts.IfNoneMatch.All() || !opts.IfMatch.IsZero()
 		query, err := precommitQuery(ctx, PrecommitQuery{
 			ObjectStream:   opts.ObjectStream,
 			Pending:        false,
@@ -784,6 +793,10 @@ func commitInlineObject(ctx context.Context, mainAdapter Adapter, opts CommitInl
 			if query.HighestVisible.IsCommitted() {
 				return ErrFailedPrecondition.New("object already exists")
 			}
+		}
+
+		if err := query.verifyIfMatch(opts.IfMatch); err != nil {
+			return err
 		}
 
 		reusePreviousObject := reusePreviousObject(opts.Versioned, query.Unversioned, query.HighestVersion)

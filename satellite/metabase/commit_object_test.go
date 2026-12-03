@@ -3181,6 +3181,266 @@ func TestConditionalWrites(t *testing.T) {
 	})
 }
 
+func TestConditionalWritesIfMatch(t *testing.T) {
+	metabasetest.Run(t, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
+		// another returns a stream at the same location as obj, with a new stream ID and a
+		// version higher than any used before at it.
+		nextVersion := metabase.Version(1000)
+		another := func(obj metabase.ObjectStream) metabase.ObjectStream {
+			nextVersion++
+			obj.Version = nextVersion
+			obj.StreamID = testrand.UUID()
+			return obj
+		}
+
+		// commit commits a new pending object at obj with the condition IfMatch.StreamID.
+		commit := func(t *testing.T, obj metabase.ObjectStream, versioned bool, ifMatch uuid.UUID, errClass *errs.Class) metabase.Object {
+			metabasetest.CreatePendingObject(ctx, t, db, obj, 0)
+			return metabasetest.CommitObject{
+				Opts: metabase.CommitObject{
+					ObjectStream: obj,
+					Versioned:    versioned,
+					IfMatch:      metabase.IfMatch{StreamID: ifMatch},
+				},
+				ErrClass: errClass,
+			}.Check(ctx, t, db)
+		}
+
+		// requireLatest checks that object is the latest committed version at its location.
+		requireLatest := func(t *testing.T, object metabase.Object) {
+			metabasetest.GetObjectLastCommitted{
+				Opts:   metabase.GetObjectLastCommitted{ObjectLocation: object.Location()},
+				Result: object,
+			}.Check(ctx, t, db)
+		}
+
+		// requireMissing checks that there's no committed version at loc.
+		requireMissing := func(t *testing.T, loc metabase.ObjectLocation) {
+			metabasetest.GetObjectLastCommitted{
+				Opts:     metabase.GetObjectLastCommitted{ObjectLocation: loc},
+				ErrClass: &metabase.ErrObjectNotFound,
+			}.Check(ctx, t, db)
+		}
+
+		// markerAt returns the delete marker that deleting the object at loc adds, with the
+		// stream ID and version that the steps leave out.
+		markerAt := func(loc metabase.ObjectLocation, status metabase.ObjectStatus) metabase.Object {
+			return metabase.Object{
+				ObjectStream: metabase.ObjectStream{ProjectID: loc.ProjectID, BucketName: loc.BucketName, ObjectKey: loc.ObjectKey},
+				CreatedAt:    time.Now(),
+				Status:       status,
+			}
+		}
+
+		// deleteVersioned deletes the latest version at loc in a versioned bucket, and returns the
+		// delete marker that the deletion adds.
+		deleteVersioned := func(t *testing.T, loc metabase.ObjectLocation) metabase.Object {
+			return metabasetest.DeleteObjectLastCommitted{
+				Opts: metabase.DeleteObjectLastCommitted{
+					ObjectLocation: loc,
+					Versioned:      true,
+				},
+				Result: metabase.DeleteObjectResult{
+					Markers: []metabase.Object{markerAt(loc, metabase.DeleteMarkerVersioned)},
+				},
+			}.Check(ctx, t, db).Markers[0]
+		}
+
+		for _, versioned := range []bool{false, true} {
+			name := "unversioned"
+			if versioned {
+				name = "versioned"
+			}
+
+			t.Run("CommitObject "+name, func(t *testing.T) {
+				defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+				first := commit(t, metabasetest.RandObjectStream(), versioned, uuid.UUID{}, nil)
+
+				// There's no object at another location.
+				commit(t, metabasetest.RandObjectStream(), versioned, first.StreamID, &metabase.ErrObjectNotFound)
+
+				// Another stream ID doesn't match.
+				commit(t, another(first.ObjectStream), versioned, testrand.UUID(), &metabase.ErrFailedPrecondition)
+				requireLatest(t, first)
+
+				second := commit(t, another(first.ObjectStream), versioned, first.StreamID, nil)
+				requireLatest(t, second)
+
+				// The first version is no longer the latest.
+				commit(t, another(first.ObjectStream), versioned, first.StreamID, &metabase.ErrFailedPrecondition)
+				requireLatest(t, second)
+			})
+		}
+
+		t.Run("CommitObject recreated at the same version", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			// An object that's deleted and written again can get the same version, so only the
+			// stream ID tells the two apart.
+			first := metabasetest.CreateObject(ctx, t, db, metabasetest.RandObjectStream(), 0)
+			_, err := db.DeleteObjectLastCommitted(ctx, metabase.DeleteObjectLastCommitted{ObjectLocation: first.Location()})
+			require.NoError(t, err)
+			stream := first.ObjectStream
+			stream.StreamID = testrand.UUID()
+			recreated := metabasetest.CreateObject(ctx, t, db, stream, 0)
+			require.Equal(t, first.Version, recreated.Version)
+
+			commit(t, another(first.ObjectStream), false, first.StreamID, &metabase.ErrFailedPrecondition)
+			requireLatest(t, recreated)
+			requireLatest(t, commit(t, another(first.ObjectStream), false, recreated.StreamID, nil))
+		})
+
+		t.Run("CommitObject delete marker", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			object := metabasetest.CreateObjectVersioned(ctx, t, db, metabasetest.RandObjectStream(), 0)
+			marker := deleteVersioned(t, object.Location())
+
+			// A delete marker never matches, not even its own stream ID.
+			commit(t, another(object.ObjectStream), true, object.StreamID, &metabase.ErrMethodNotAllowed)
+			commit(t, another(object.ObjectStream), true, marker.StreamID, &metabase.ErrMethodNotAllowed)
+			requireMissing(t, object.Location())
+		})
+
+		t.Run("CommitObject IfMatch", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			commitExists := func(t *testing.T, obj metabase.ObjectStream, errClass *errs.Class) metabase.Object {
+				metabasetest.CreatePendingObject(ctx, t, db, obj, 0)
+				return metabasetest.CommitObject{
+					Opts: metabase.CommitObject{
+						ObjectStream: obj,
+						Versioned:    true,
+						IfMatch:      metabase.IfMatch{Exists: true},
+					},
+					ErrClass: errClass,
+				}.Check(ctx, t, db)
+			}
+
+			obj := metabasetest.RandObjectStream()
+			commitExists(t, obj, &metabase.ErrObjectNotFound)
+
+			object := metabasetest.CreateObjectVersioned(ctx, t, db, another(obj), 0)
+			requireLatest(t, commitExists(t, another(obj), nil))
+
+			deleteVersioned(t, object.Location())
+			commitExists(t, another(obj), &metabase.ErrMethodNotAllowed)
+		})
+
+		t.Run("CommitObject expired", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			// createExpired creates a version at obj in a versioned bucket that has expired.
+			createExpired := func(t *testing.T, obj metabase.ObjectStream) {
+				expiresAt := time.Now().Add(-time.Hour)
+				metabasetest.BeginObjectExactVersion{
+					Opts: metabase.BeginObjectExactVersion{
+						ObjectStream: obj,
+						Encryption:   metabasetest.DefaultEncryption,
+						ExpiresAt:    &expiresAt,
+					},
+				}.Check(ctx, t, db)
+				metabasetest.CommitObject{
+					Opts: metabase.CommitObject{ObjectStream: obj, ExpiresAt: &expiresAt, Versioned: true},
+				}.Check(ctx, t, db)
+			}
+
+			commitExists := func(t *testing.T, obj metabase.ObjectStream, errClass *errs.Class) metabase.Object {
+				metabasetest.CreatePendingObject(ctx, t, db, obj, 0)
+				return metabasetest.CommitObject{
+					Opts: metabase.CommitObject{
+						ObjectStream: obj,
+						Versioned:    true,
+						IfMatch:      metabase.IfMatch{Exists: true},
+					},
+					ErrClass: errClass,
+				}.Check(ctx, t, db)
+			}
+
+			// An expired version doesn't exist.
+			obj := metabasetest.RandObjectStream()
+			createExpired(t, another(obj))
+			commitExists(t, another(obj), &metabase.ErrObjectNotFound)
+
+			// The latest version that hasn't expired is the one that matches.
+			first := commit(t, another(obj), true, uuid.UUID{}, nil)
+			createExpired(t, another(obj))
+			second := commit(t, another(obj), true, first.StreamID, nil)
+			requireLatest(t, second)
+		})
+
+		t.Run("CommitInlineObject", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			object := metabasetest.CreateObject(ctx, t, db, metabasetest.RandObjectStream(), 0)
+
+			commitInline := func(ifMatch uuid.UUID, errClass *errs.Class) metabase.Object {
+				return metabasetest.CommitInlineObject{
+					Opts: metabase.CommitInlineObject{
+						ObjectStream: another(object.ObjectStream),
+						Encryption:   metabasetest.DefaultEncryption,
+						CommitInlineSegment: metabase.CommitInlineSegment{
+							EncryptedKey:      testrand.Bytes(32),
+							EncryptedKeyNonce: testrand.Bytes(32),
+							PlainSize:         512,
+							InlineData:        testrand.Bytes(100),
+						},
+						IfMatch: metabase.IfMatch{StreamID: ifMatch},
+					},
+					ErrClass: errClass,
+				}.Check(ctx, t, db)
+			}
+
+			commitInline(testrand.UUID(), &metabase.ErrFailedPrecondition)
+			requireLatest(t, object)
+
+			requireLatest(t, commitInline(object.StreamID, nil))
+		})
+
+		t.Run("FinishCopyObject", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			projectID := testrand.UUID()
+
+			srcStream := metabasetest.RandObjectStream()
+			srcStream.ProjectID = projectID
+			src := metabasetest.CreateObject(ctx, t, db, srcStream, 0)
+
+			dstStream := metabasetest.RandObjectStream()
+			dstStream.ProjectID = projectID
+			dst := metabasetest.CreateObject(ctx, t, db, dstStream, 0)
+
+			finishCopy := func(ifMatch uuid.UUID) *metabase.FinishCopyObject {
+				return &metabase.FinishCopyObject{
+					ObjectStream:          src.ObjectStream,
+					NewStreamID:           testrand.UUID(),
+					NewBucket:             dst.BucketName,
+					NewEncryptedObjectKey: dst.ObjectKey,
+					NewEncryptedUserData: metabase.EncryptedUserData{
+						EncryptedMetadataNonce:        testrand.Nonce().Bytes(),
+						EncryptedMetadataEncryptedKey: testrand.Bytes(32),
+					},
+					IfMatch: metabase.IfMatch{StreamID: ifMatch},
+				}
+			}
+
+			// The source's stream ID doesn't match the destination.
+			metabasetest.FinishCopyObject{
+				Opts:     *finishCopy(src.StreamID),
+				ErrClass: &metabase.ErrFailedPrecondition,
+			}.Check(ctx, t, db)
+			requireLatest(t, dst)
+
+			copied, _, _ := metabasetest.CreateObjectCopy{
+				OriginalObject: src,
+				FinishObject:   finishCopy(dst.StreamID),
+			}.Run(ctx, t, db)
+			requireLatest(t, copied)
+		})
+	})
+}
+
 // TestConditionalRace checks that conditional writes are atomic: operations that race for an
 // object behave as if they ran one at a time, so of those conditional on the same state, only one
 // succeeds, and none succeeds against a state that a concurrent write replaced.
@@ -3238,6 +3498,13 @@ func TestConditionalRace(t *testing.T) {
 			return n
 		}
 
+		create := func(t *testing.T, versioned bool) metabase.Object {
+			if versioned {
+				return metabasetest.CreateObjectVersioned(ctx, t, db, metabasetest.RandObjectStream(), 0)
+			}
+			return metabasetest.CreateObject(ctx, t, db, metabasetest.RandObjectStream(), 0)
+		}
+
 		// pendings creates n pending objects at the location of obj, with versions after it.
 		pendings := func(t *testing.T, obj metabase.ObjectStream, n int) []metabase.ObjectStream {
 			streams := make([]metabase.ObjectStream, n)
@@ -3250,18 +3517,19 @@ func TestConditionalRace(t *testing.T) {
 			return streams
 		}
 
-		commit := func(stream metabase.ObjectStream, versioned bool, ifNoneMatch []string) func() error {
+		commit := func(stream metabase.ObjectStream, versioned bool, ifMatch uuid.UUID, ifNoneMatch []string) func() error {
 			return func() error {
 				_, err := db.CommitObject(ctx, metabase.CommitObject{
 					ObjectStream: stream,
 					Versioned:    versioned,
+					IfMatch:      metabase.IfMatch{StreamID: ifMatch},
 					IfNoneMatch:  ifNoneMatch,
 				})
 				return err
 			}
 		}
 
-		commitInline := func(stream metabase.ObjectStream, versioned bool, ifNoneMatch []string) func() error {
+		commitInline := func(stream metabase.ObjectStream, versioned bool, ifMatch uuid.UUID, ifNoneMatch []string) func() error {
 			return func() error {
 				_, err := db.CommitInlineObject(ctx, metabase.CommitInlineObject{
 					ObjectStream: stream,
@@ -3273,6 +3541,7 @@ func TestConditionalRace(t *testing.T) {
 						InlineData:        testrand.Bytes(16),
 					},
 					Versioned:   versioned,
+					IfMatch:     metabase.IfMatch{StreamID: ifMatch},
 					IfNoneMatch: ifNoneMatch,
 				})
 				return err
@@ -3321,11 +3590,20 @@ func TestConditionalRace(t *testing.T) {
 
 			// Operations conditional on the same state: exactly one succeeds.
 
+			run(t, "CommitObject IfMatchStreamID"+suffix, func(t *testing.T) {
+				first := create(t, versioned)
+				var ops []func() error
+				for _, stream := range pendings(t, first.ObjectStream, racers) {
+					ops = append(ops, commit(stream, versioned, first.StreamID, nil))
+				}
+				exactlyOne(t, race(ops...))
+			})
+
 			run(t, "CommitObject IfNoneMatch"+suffix, func(t *testing.T) {
 				obj := metabasetest.RandObjectStream()
 				var ops []func() error
 				for _, stream := range pendings(t, obj, racers) {
-					ops = append(ops, commit(stream, versioned, []string{"*"}))
+					ops = append(ops, commit(stream, versioned, uuid.UUID{}, []string{"*"}))
 				}
 				exactlyOne(t, race(ops...))
 			})
@@ -3334,7 +3612,47 @@ func TestConditionalRace(t *testing.T) {
 				// There's no row at the location to lock.
 				var ops []func() error
 				for _, stream := range inlineStreams(metabasetest.RandObjectStream(), racers) {
-					ops = append(ops, commitInline(stream, versioned, []string{"*"}))
+					ops = append(ops, commitInline(stream, versioned, uuid.UUID{}, []string{"*"}))
+				}
+				exactlyOne(t, race(ops...))
+			})
+
+			run(t, "CommitInlineObject IfMatchStreamID"+suffix, func(t *testing.T) {
+				first := create(t, versioned)
+				var ops []func() error
+				for _, stream := range inlineStreams(first.ObjectStream, racers) {
+					ops = append(ops, commitInline(stream, versioned, first.StreamID, nil))
+				}
+				exactlyOne(t, race(ops...))
+			})
+
+			run(t, "FinishCopyObject IfMatchStreamID"+suffix, func(t *testing.T) {
+				src := create(t, versioned)
+				dstStream := metabasetest.RandObjectStream()
+				dstStream.ProjectID = src.ProjectID
+				var dst metabase.Object
+				if versioned {
+					dst = metabasetest.CreateObjectVersioned(ctx, t, db, dstStream, 0)
+				} else {
+					dst = metabasetest.CreateObject(ctx, t, db, dstStream, 0)
+				}
+				var ops []func() error
+				for range racers {
+					ops = append(ops, func() error {
+						_, err := db.FinishCopyObject(ctx, metabase.FinishCopyObject{
+							ObjectStream:          src.ObjectStream,
+							NewStreamID:           testrand.UUID(),
+							NewBucket:             dst.BucketName,
+							NewEncryptedObjectKey: dst.ObjectKey,
+							NewVersioned:          versioned,
+							NewEncryptedUserData: metabase.EncryptedUserData{
+								EncryptedMetadataNonce:        testrand.Nonce().Bytes(),
+								EncryptedMetadataEncryptedKey: testrand.Bytes(32),
+							},
+							IfMatch: metabase.IfMatch{StreamID: dst.StreamID},
+						})
+						return err
+					})
 				}
 				exactlyOne(t, race(ops...))
 			})
@@ -3342,13 +3660,31 @@ func TestConditionalRace(t *testing.T) {
 			// Conditional operations against unconditional ones: the result must be one that the
 			// operations would have in some order, one at a time.
 
+			run(t, "CommitObject IfMatchStreamID against unconditional CommitObject"+suffix, func(t *testing.T) {
+				first := create(t, versioned)
+				streams := pendings(t, first.ObjectStream, racers)
+				unconditional := streams[0]
+				ops := []func() error{commit(unconditional, versioned, uuid.UUID{}, nil)}
+				for _, stream := range streams[1:] {
+					ops = append(ops, commit(stream, versioned, first.StreamID, nil))
+				}
+				errs := race(ops...)
+				require.NoError(t, errs[0], "unconditional commit")
+				assert.LessOrEqual(t, succeeded(t, errs[1:]), 1, "conditional commits that succeeded")
+				// A conditional commit either came first, or failed, so the unconditional one is
+				// the latest.
+				object, ok := latest(t, first.Location())
+				require.True(t, ok)
+				assert.Equal(t, unconditional.StreamID, object.StreamID, "a conditional commit committed after the unconditional one")
+			})
+
 			run(t, "CommitInlineObject IfNoneMatch against unconditional CommitInlineObject"+suffix, func(t *testing.T) {
 				// There's no row at the location to lock.
 				streams := inlineStreams(metabasetest.RandObjectStream(), racers)
 				unconditional := streams[0]
-				ops := []func() error{commitInline(unconditional, versioned, nil)}
+				ops := []func() error{commitInline(unconditional, versioned, uuid.UUID{}, nil)}
 				for _, stream := range streams[1:] {
-					ops = append(ops, commitInline(stream, versioned, []string{"*"}))
+					ops = append(ops, commitInline(stream, versioned, uuid.UUID{}, []string{"*"}))
 				}
 				errs := race(ops...)
 				require.NoError(t, errs[0], "unconditional commit")
@@ -3362,9 +3698,9 @@ func TestConditionalRace(t *testing.T) {
 				// There's no committed object at the location, only the pending ones.
 				streams := pendings(t, metabasetest.RandObjectStream(), racers)
 				unconditional := streams[0]
-				ops := []func() error{commit(unconditional, versioned, nil)}
+				ops := []func() error{commit(unconditional, versioned, uuid.UUID{}, nil)}
 				for _, stream := range streams[1:] {
-					ops = append(ops, commit(stream, versioned, []string{"*"}))
+					ops = append(ops, commit(stream, versioned, uuid.UUID{}, []string{"*"}))
 				}
 				errs := race(ops...)
 				require.NoError(t, errs[0], "unconditional commit")
@@ -3381,7 +3717,7 @@ func TestConditionalRace(t *testing.T) {
 				unconditional, conditional := streams[0], streams[1]
 				errs := make([]error, 2)
 				var wg sync.WaitGroup
-				wg.Go(func() { errs[0] = commit(unconditional, versioned, nil)() })
+				wg.Go(func() { errs[0] = commit(unconditional, versioned, uuid.UUID{}, nil)() })
 				// The unconditional commit waits after its precommit query by now.
 				time.Sleep(3 * time.Millisecond)
 				// The upload's version is far above the others, as a timestamp version would be,
@@ -3389,7 +3725,7 @@ func TestConditionalRace(t *testing.T) {
 				upload := conditional
 				upload.Version += 1000
 				pendings(t, upload, 1)
-				wg.Go(func() { errs[1] = commit(conditional, versioned, []string{"*"})() })
+				wg.Go(func() { errs[1] = commit(conditional, versioned, uuid.UUID{}, []string{"*"})() })
 				wg.Wait()
 
 				require.NoError(t, errs[0], "unconditional commit")
@@ -3414,6 +3750,52 @@ func TestConditionalRace(t *testing.T) {
 				require.True(t, ok)
 				assert.Equal(t, unconditional.StreamID, object.StreamID, "the conditional commit committed after the unconditional one")
 			})
+
+			run(t, "CommitObject IfMatchStreamID against unconditional DeleteObjectLastCommitted"+suffix, func(t *testing.T) {
+				first := create(t, versioned)
+				ops := []func() error{func() error {
+					_, err := db.DeleteObjectLastCommitted(ctx, metabase.DeleteObjectLastCommitted{
+						ObjectLocation: first.Location(),
+						Versioned:      versioned,
+					})
+					return err
+				}}
+				for _, stream := range pendings(t, first.ObjectStream, racers-1) {
+					ops = append(ops, commit(stream, versioned, first.StreamID, nil))
+				}
+				errs := race(ops...)
+				require.NoError(t, errs[0], "unconditional deletion")
+				assert.LessOrEqual(t, succeeded(t, errs[1:]), 1, "conditional commits that succeeded")
+				// A conditional commit either came first, or failed, so the deletion is the last.
+				_, ok := latest(t, first.Location())
+				assert.False(t, ok, "a conditional commit committed after the deletion")
+			})
 		}
+
+		run(t, "CommitObject IfMatchStreamID against DeleteObjectExactVersion unversioned", func(t *testing.T) {
+			first := create(t, false)
+			var removed int
+			ops := []func() error{func() error {
+				result, err := db.DeleteObjectExactVersion(ctx, metabase.DeleteObjectExactVersion{
+					ObjectLocation: first.Location(),
+					Version:        first.Version,
+					StreamIDSuffix: first.StreamIDSuffix(),
+				})
+				removed = len(result.Removed)
+				return err
+			}}
+			for _, stream := range pendings(t, first.ObjectStream, racers-1) {
+				ops = append(ops, commit(stream, false, first.StreamID, nil))
+			}
+			errs := race(ops...)
+			require.NoError(t, errs[0], "deletion")
+			n := succeeded(t, errs[1:])
+			assert.LessOrEqual(t, n, 1, "conditional commits that succeeded")
+			// A conditional commit replaces the version, so the deletion either came first and
+			// removed it, failing the commits, or came after one and removed nothing.
+			if n == 1 {
+				assert.Zero(t, removed, "objects that the deletion removed after a conditional commit")
+			}
+		})
 	})
 }

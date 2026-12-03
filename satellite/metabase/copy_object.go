@@ -91,6 +91,8 @@ type FinishCopyObject struct {
 
 	// IfNoneMatch is an optional field for conditional writes.
 	IfNoneMatch IfNoneMatch
+	// IfMatch makes the write conditional on the object's latest version.
+	IfMatch IfMatch
 
 	TransmitEvent bool
 }
@@ -106,7 +108,7 @@ func (finishCopy FinishCopyObject) NewLocation() ObjectLocation {
 
 // conditional returns whether the copy is conditional on the destination's latest version.
 func (finishCopy FinishCopyObject) conditional() bool {
-	return finishCopy.IfNoneMatch.All()
+	return finishCopy.IfNoneMatch.All() || !finishCopy.IfMatch.IsZero()
 }
 
 // Verify verifies metabase.FinishCopyObject data.
@@ -355,6 +357,10 @@ func (db *DB) FinishCopyObject(ctx context.Context, opts FinishCopyObject) (obje
 			if query.HighestVisible.IsCommitted() {
 				return ErrFailedPrecondition.New("object already exists")
 			}
+		}
+
+		if err := query.verifyIfMatch(opts.IfMatch); err != nil {
+			return err
 		}
 
 		// When committing unversioned objects we need to delete any previous unversioned objects.

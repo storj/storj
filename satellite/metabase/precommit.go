@@ -97,6 +97,10 @@ type PrecommitInfo struct {
 	// This is used to handle "IfNoneMatch" query. We need to know whether
 	// the we consider the object to exist or not.
 	HighestVisible ObjectStatus
+	// HighestVisibleStreamID identifies the highest version that's either
+	// committed or a delete marker, which IfMatch.StreamID is checked against.
+	// It's zero when there's no such version.
+	HighestVisibleStreamID uuid.UUID
 	// Unversioned is the unversioned object at the given location. It is
 	// returned when params.Unversioned or params.FullUnversioned is true.
 	//
@@ -107,6 +111,22 @@ type PrecommitInfo struct {
 	// FullUnversioned is the unversioned object at the given location.
 	// It is returned when params.FullUnversioned is true.
 	FullUnversioned *RawObject
+}
+
+// verifyIfMatch checks the condition of a write against the object's highest version that's
+// committed or a delete marker, which the query returns with HighestVisible.
+func (info *PrecommitInfo) verifyIfMatch(ifMatch IfMatch) error {
+	switch {
+	case ifMatch.IsZero():
+		return nil
+	case info.HighestVisible.IsDeleteMarker():
+		return ErrMethodNotAllowed.New("object's latest version is a delete marker")
+	case !info.HighestVisible.IsCommitted():
+		return ErrObjectNotFound.New("object doesn't exist")
+	case !ifMatch.StreamID.IsZero() && info.HighestVisibleStreamID != ifMatch.StreamID:
+		return ErrFailedPrecondition.New("object's latest version isn't the expected one")
+	}
+	return nil
 }
 
 // PrecommitUnversionedObject is information necessary to delete unversioned object
@@ -286,7 +306,7 @@ func (ptx *postgresTransactionAdapter) precommitQuery(ctx context.Context, opts 
 	// highest visible
 	if opts.HighestVisible {
 		err := ptx.tx.QueryRowContext(ctx, `
-			SELECT status
+			SELECT status, stream_id
 			FROM objects
 			WHERE (project_id, bucket_name, object_key) = ($1, $2, $3)
 				AND version > 0
@@ -296,7 +316,7 @@ func (ptx *postgresTransactionAdapter) precommitQuery(ctx context.Context, opts 
 				AND (expires_at IS NULL OR expires_at > clock_timestamp())
 			ORDER BY version DESC
 			LIMIT 1
-		`, opts.ProjectID, opts.BucketName, opts.ObjectKey).Scan(&info.HighestVisible)
+		`, opts.ProjectID, opts.BucketName, opts.ObjectKey).Scan(&info.HighestVisible, &info.HighestVisibleStreamID)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, Error.Wrap(err)
 		}
@@ -480,7 +500,7 @@ func (tx *tidbTransactionAdapter) precommitQuery(ctx context.Context, opts Preco
 		}
 		queryHighestVisible = dx.Query{
 			Statement: `
-				SELECT status
+				SELECT status, stream_id
 				FROM objects
 				WHERE (project_id, bucket_name, object_key) = (?, ?, ?)
 					AND version > 0
@@ -490,7 +510,7 @@ func (tx *tidbTransactionAdapter) precommitQuery(ctx context.Context, opts Preco
 				LIMIT 1
 				` + lock,
 			Args: []any{opts.ProjectID, opts.BucketName, opts.ObjectKey},
-			Do:   dx.ScanRowOptional(&info.HighestVisible),
+			Do:   dx.ScanRowOptional(&info.HighestVisible, &info.HighestVisibleStreamID),
 		}
 	}
 
