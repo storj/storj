@@ -8,9 +8,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"strings"
-
-	"github.com/zeebo/errs"
 
 	"storj.io/common/identity"
 	"storj.io/common/storj"
@@ -77,30 +74,13 @@ func (idents *peerIdentities) BatchGet(ctx context.Context, nodeIDs storj.NodeID
 		return nil, nil
 	}
 
-	args := make([]interface{}, 0, nodeIDs.Len())
-	for _, nodeID := range nodeIDs {
-		args = append(args, nodeID)
-	}
-
-	// TODO: optimize using arrays like overlay
-
-	rows, err := idents.db.QueryContext(ctx, idents.db.Rebind(`
-		SELECT chain
-		FROM peer_identities
-		WHERE node_id IN (?`+strings.Repeat(", ?", len(nodeIDs)-1)+`)
-	`), args...)
+	rows, err := idents.db.All_PeerIdentity_Chain_By_NodeId_In(ctx, nodeIDs.Bytes())
 	if err != nil {
 		return nil, Error.Wrap(err)
 	}
-	defer func() { err = errs.Combine(err, rows.Err(), rows.Close()) }()
 
-	for rows.Next() {
-		var peerChain []byte
-		err := rows.Scan(&peerChain)
-		if err != nil {
-			return nil, Error.Wrap(err)
-		}
-		ident, err := identity.DecodePeerIdentity(ctx, peerChain)
+	for _, row := range rows {
+		ident, err := identity.DecodePeerIdentity(ctx, row.Chain)
 		if err != nil {
 			return nil, Error.Wrap(err)
 		}

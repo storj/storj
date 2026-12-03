@@ -109,37 +109,21 @@ func (customers *customers) GetUserID(ctx context.Context, customerID string) (_
 func (customers *customers) List(ctx context.Context, userIDCursor uuid.UUID, limit int, before time.Time) (page stripe.CustomersPage, err error) {
 	defer mon.Task()(&ctx)(&err)
 
-	rows, err := customers.db.QueryContext(ctx, customers.db.Rebind(`
-		SELECT
-			stripe_customers.user_id, stripe_customers.customer_id, stripe_customers.billing_customer_id, stripe_customers.package_plan, stripe_customers.purchased_package_at
-		FROM
-			stripe_customers
-		WHERE
-			stripe_customers.user_id > ? AND
-			stripe_customers.created_at < ?
-		ORDER BY stripe_customers.user_id ASC
-		LIMIT ?
-	`), userIDCursor, before, limit+1)
+	rows, err := customers.db.Limited_StripeCustomersPage(ctx,
+		dbx.StripeCustomer_UserId(userIDCursor[:]),
+		dbx.StripeCustomer_CreatedAt(before),
+		limit+1, 0)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return stripe.CustomersPage{}, nil
-		}
 		return stripe.CustomersPage{}, err
 	}
-	defer func() { err = errs.Combine(err, rows.Close()) }()
 
-	results := []stripe.Customer{}
-	for rows.Next() {
-		var customer stripe.Customer
-		err := rows.Scan(&customer.UserID, &customer.ID, &customer.BillingID, &customer.PackagePlan, &customer.PackagePurchasedAt)
+	results := make([]stripe.Customer, 0, len(rows))
+	for _, row := range rows {
+		customer, err := fromDBXCustomer(row)
 		if err != nil {
 			return stripe.CustomersPage{}, errs.New("unable to get stripe customer: %+v", err)
 		}
-
-		results = append(results, customer)
-	}
-	if err := rows.Err(); err != nil {
-		return stripe.CustomersPage{}, errs.New("error while listing stripe customers: %+v", err)
+		results = append(results, *customer)
 	}
 
 	if len(results) == limit+1 {

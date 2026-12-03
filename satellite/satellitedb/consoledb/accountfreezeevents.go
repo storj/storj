@@ -16,7 +16,6 @@ import (
 	"storj.io/common/uuid"
 	"storj.io/storj/satellite/console"
 	"storj.io/storj/satellite/satellitedb/dbx"
-	"storj.io/storj/shared/tagsql"
 )
 
 var (
@@ -90,32 +89,13 @@ func (events *accountFreezeEvents) HasEvents(ctx context.Context, userID uuid.UU
 		return false, Error.New("eventTypes cannot be empty")
 	}
 
-	var rows tagsql.Rows
-	if len(eventTypes) == 1 {
-		rows, err = events.db.QueryContext(ctx, events.db.Rebind(`
-		SELECT 1
-		FROM account_freeze_events
-			WHERE user_id = ? AND event = ?
-			LIMIT 1
-		`), userID, int(eventTypes[0]))
-	} else {
-		types := make([]string, 0, len(eventTypes))
-		for _, t := range eventTypes {
-			types = append(types, strconv.Itoa(int(t)))
-		}
-		rows, err = events.db.QueryContext(ctx, events.db.Rebind(`
-		SELECT 1
-		FROM account_freeze_events
-			WHERE user_id = ? AND event IN (`+strings.Join(types, ",")+`)
-			LIMIT 1
-		`), userID)
+	types := make([]int, 0, len(eventTypes))
+	for _, t := range eventTypes {
+		types = append(types, int(t))
 	}
-	if err != nil {
-		return false, Error.Wrap(err)
-	}
-	defer func() { err = errs.Combine(err, rows.Close()) }()
 
-	return rows.Next(), rows.Err()
+	has, err := events.db.Has_AccountFreezeEvent_By_UserId_And_Event_In(ctx, dbx.AccountFreezeEvent_UserId(userID.Bytes()), types)
+	return has, Error.Wrap(err)
 }
 
 // GetAllEvents is a method for querying all account freeze events or events of particular types from the database.

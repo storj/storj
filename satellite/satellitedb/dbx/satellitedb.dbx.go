@@ -14740,6 +14740,10 @@ type ChainId_MAXBlockNumber_Row struct {
 	MAXBlockNumber *int64
 }
 
+type Chain_Row struct {
+	Chain []byte
+}
+
 type CreatedBy_CreatedAt_Placement_Row struct {
 	CreatedBy []byte
 	CreatedAt time.Time
@@ -14763,6 +14767,10 @@ type EgressAllocated_EgressSettled_EgressDead_Row struct {
 	EgressAllocated uint64
 	EgressSettled   uint64
 	EgressDead      uint64
+}
+
+type Email_Row struct {
+	Email string
 }
 
 type Id_CreatedAt_Wallet_Disqualified_Row struct {
@@ -14814,6 +14822,16 @@ type Id_ExitInitiatedAt_ExitLoopCompletedAt_ExitFinishedAt_ExitSuccess_Row struc
 	ExitSuccess         bool
 }
 
+type Id_FullName_Email_Status_Kind_CreatedAt_TenantId_Row struct {
+	Id        []byte
+	FullName  string
+	Email     string
+	Status    int
+	Kind      int
+	CreatedAt time.Time
+	TenantId  *string
+}
+
 type Id_LastIpPort_Row struct {
 	Id         []byte
 	LastIpPort *string
@@ -14862,6 +14880,10 @@ type NodeId_COUNT_Row struct {
 type NodeId_Distributed_Row struct {
 	NodeId      []byte
 	Distributed int64
+}
+
+type NodeId_Row struct {
+	NodeId []byte
 }
 
 type NodeId_SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row struct {
@@ -18013,6 +18035,49 @@ func (obj *pgxImpl) First_ReverificationAudits_By_NodeId_OrderBy_Asc_StreamId_As
 
 }
 
+func (obj *pgxImpl) All_ContainedNodeIds(ctx context.Context) (
+	rows []*NodeId_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT reverification_audits.node_id FROM reverification_audits GROUP BY reverification_audits.node_id")
+
+	var __values []any
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*NodeId_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				row := &NodeId_Row{}
+				err = __rows.Scan(&row.NodeId)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
+
+}
+
 func (obj *pgxImpl) Get_StripeCustomer_PackagePlan_StripeCustomer_PurchasedPackageAt_By_UserId(ctx context.Context,
 	stripe_customer_user_id StripeCustomer_UserId_Field) (
 	row *PackagePlan_PurchasedPackageAt_Row, err error) {
@@ -18843,6 +18908,55 @@ func (obj *pgxImpl) All_StorjscanLastBlocks(ctx context.Context,
 
 }
 
+func (obj *pgxImpl) Limited_StripeCustomersPage(ctx context.Context,
+	stripe_customer_user_id_greater StripeCustomer_UserId_Field,
+	stripe_customer_created_at_less StripeCustomer_CreatedAt_Field,
+	limit int, offset int64) (
+	rows []*StripeCustomer, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT stripe_customers.user_id, stripe_customers.customer_id, stripe_customers.billing_customer_id, stripe_customers.package_plan, stripe_customers.purchased_package_at, stripe_customers.created_at FROM stripe_customers WHERE stripe_customers.user_id > ? AND stripe_customers.created_at < ? ORDER BY stripe_customers.user_id LIMIT ? OFFSET ?")
+
+	var __values []any
+	__values = append(__values, stripe_customer_user_id_greater.value(), stripe_customer_created_at_less.value())
+
+	__values = append(__values, limit, offset)
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*StripeCustomer, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				stripe_customer := &StripeCustomer{}
+				err = __rows.Scan(&stripe_customer.UserId, &stripe_customer.CustomerId, &stripe_customer.BillingCustomerId, &stripe_customer.PackagePlan, &stripe_customer.PurchasedPackageAt, &stripe_customer.CreatedAt)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, stripe_customer)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
+
+}
+
 func (obj *pgxImpl) All_ChangeHistory_By_UserId_OrderBy_Desc_Timestamp(ctx context.Context,
 	change_history_user_id ChangeHistory_UserId_Field) (
 	rows []*ChangeHistory, err error) {
@@ -19231,6 +19345,57 @@ func (obj *pgxImpl) Get_PeerIdentity_LeafSerialNumber_By_NodeId(ctx context.Cont
 		return (*LeafSerialNumber_Row)(nil), obj.makeErr(err)
 	}
 	return row, nil
+
+}
+
+func (obj *pgxImpl) All_PeerIdentity_Chain_By_NodeId_In(ctx context.Context,
+	peer_identity_node_id_in [][]byte) (
+	rows []*Chain_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __in_0 = &__sqlbundle_Hole{SQL: __sqlbundle_Literal("peer_identities.node_id")}
+
+	var __embed_stmt = __sqlbundle_Literals{Join: "", SQLs: []__sqlbundle_SQL{__sqlbundle_Literal("SELECT peer_identities.chain FROM peer_identities WHERE "), __in_0}}
+
+	var __values []any
+	{
+		__in_sql, __in_values := obj.InClause(__in_0.SQL.Render(), peer_identity_node_id_in)
+		__in_0.SQL = __sqlbundle_Literal(__in_sql)
+		__values = append(__values, __in_values...)
+	}
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*Chain_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				row := &Chain_Row{}
+				err = __rows.Scan(&row.Chain)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
 
 }
 
@@ -21643,6 +21808,31 @@ func (obj *pgxImpl) All_ProjectMember_By_MemberId(ctx context.Context,
 
 }
 
+func (obj *pgxImpl) Count_ProjectMember_By_ProjectId(ctx context.Context,
+	project_member_project_id ProjectMember_ProjectId_Field) (
+	count int64, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT COUNT(*) FROM project_members WHERE project_members.project_id = ?")
+
+	var __values []any
+	__values = append(__values, project_member_project_id.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	err = obj.queryRowContext(ctx, __stmt, __values...).Scan(&count)
+	if err != nil {
+		return 0, obj.makeErr(err)
+	}
+
+	return count, nil
+
+}
+
 func (obj *pgxImpl) Get_ProjectInvitation_By_ProjectId_And_Email(ctx context.Context,
 	project_invitation_project_id ProjectInvitation_ProjectId_Field,
 	project_invitation_email ProjectInvitation_Email_Field) (
@@ -23726,6 +23916,38 @@ func (obj *pgxImpl) All_AccountFreezeEvent_By_UserId(ctx context.Context,
 
 }
 
+func (obj *pgxImpl) Has_AccountFreezeEvent_By_UserId_And_Event_In(ctx context.Context,
+	account_freeze_event_user_id AccountFreezeEvent_UserId_Field,
+	account_freeze_event_event_in []int) (
+	has bool, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __in_0 = &__sqlbundle_Hole{SQL: __sqlbundle_Literal("account_freeze_events.event")}
+
+	var __embed_stmt = __sqlbundle_Literals{Join: "", SQLs: []__sqlbundle_SQL{__sqlbundle_Literal("SELECT EXISTS( SELECT 1 FROM account_freeze_events WHERE account_freeze_events.user_id = ? AND "), __in_0, __sqlbundle_Literal(" )")}}
+
+	var __values []any
+	__values = append(__values, account_freeze_event_user_id.value())
+	{
+		__in_sql, __in_values := obj.InClause(__in_0.SQL.Render(), account_freeze_event_event_in)
+		__in_0.SQL = __sqlbundle_Literal(__in_sql)
+		__values = append(__values, __in_values...)
+	}
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	err = obj.queryRowContext(ctx, __stmt, __values...).Scan(&has)
+	if err != nil {
+		return false, obj.makeErr(err)
+	}
+	return has, nil
+
+}
+
 func (obj *pgxImpl) Get_UserSettings_By_UserId(ctx context.Context,
 	user_settings_user_id UserSettings_UserId_Field) (
 	user_settings *UserSettings, err error) {
@@ -23748,6 +23970,78 @@ func (obj *pgxImpl) Get_UserSettings_By_UserId(ctx context.Context,
 		return (*UserSettings)(nil), obj.makeErr(err)
 	}
 	return user_settings, nil
+
+}
+
+func (obj *pgxImpl) Get_UserInfoByCustomerId(ctx context.Context,
+	stripe_customer_customer_id StripeCustomer_CustomerId_Field) (
+	row *Id_FullName_Email_Status_Kind_CreatedAt_TenantId_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT users.id, users.full_name, users.email, users.status, users.kind, users.created_at, users.tenant_id FROM users  JOIN stripe_customers ON users.id = stripe_customers.user_id WHERE stripe_customers.customer_id = ?")
+
+	var __values []any
+	__values = append(__values, stripe_customer_customer_id.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	row = &Id_FullName_Email_Status_Kind_CreatedAt_TenantId_Row{}
+	err = obj.queryRowContext(ctx, __stmt, __values...).Scan(&row.Id, &row.FullName, &row.Email, &row.Status, &row.Kind, &row.CreatedAt, &row.TenantId)
+	if err != nil {
+		return (*Id_FullName_Email_Status_Kind_CreatedAt_TenantId_Row)(nil), obj.makeErr(err)
+	}
+	return row, nil
+
+}
+
+func (obj *pgxImpl) All_UserEmailsForDeletion(ctx context.Context,
+	user_status User_Status_Field,
+	user_status_updated_at_less User_StatusUpdatedAt_Field,
+	user_kind User_Kind_Field) (
+	rows []*Email_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT users.email FROM users WHERE users.status = ? AND users.status_updated_at < ? AND (users.kind = ? OR users.final_invoice_generated = true)")
+
+	var __values []any
+	__values = append(__values, user_status.value(), user_status_updated_at_less.value(), user_kind.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*Email_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				row := &Email_Row{}
+				err = __rows.Scan(&row.Email)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
 
 }
 
@@ -31187,6 +31481,49 @@ func (obj *pgxcockroachImpl) First_ReverificationAudits_By_NodeId_OrderBy_Asc_St
 
 }
 
+func (obj *pgxcockroachImpl) All_ContainedNodeIds(ctx context.Context) (
+	rows []*NodeId_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT reverification_audits.node_id FROM reverification_audits GROUP BY reverification_audits.node_id")
+
+	var __values []any
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*NodeId_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				row := &NodeId_Row{}
+				err = __rows.Scan(&row.NodeId)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
+
+}
+
 func (obj *pgxcockroachImpl) Get_StripeCustomer_PackagePlan_StripeCustomer_PurchasedPackageAt_By_UserId(ctx context.Context,
 	stripe_customer_user_id StripeCustomer_UserId_Field) (
 	row *PackagePlan_PurchasedPackageAt_Row, err error) {
@@ -32017,6 +32354,55 @@ func (obj *pgxcockroachImpl) All_StorjscanLastBlocks(ctx context.Context,
 
 }
 
+func (obj *pgxcockroachImpl) Limited_StripeCustomersPage(ctx context.Context,
+	stripe_customer_user_id_greater StripeCustomer_UserId_Field,
+	stripe_customer_created_at_less StripeCustomer_CreatedAt_Field,
+	limit int, offset int64) (
+	rows []*StripeCustomer, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT stripe_customers.user_id, stripe_customers.customer_id, stripe_customers.billing_customer_id, stripe_customers.package_plan, stripe_customers.purchased_package_at, stripe_customers.created_at FROM stripe_customers WHERE stripe_customers.user_id > ? AND stripe_customers.created_at < ? ORDER BY stripe_customers.user_id LIMIT ? OFFSET ?")
+
+	var __values []any
+	__values = append(__values, stripe_customer_user_id_greater.value(), stripe_customer_created_at_less.value())
+
+	__values = append(__values, limit, offset)
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*StripeCustomer, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				stripe_customer := &StripeCustomer{}
+				err = __rows.Scan(&stripe_customer.UserId, &stripe_customer.CustomerId, &stripe_customer.BillingCustomerId, &stripe_customer.PackagePlan, &stripe_customer.PurchasedPackageAt, &stripe_customer.CreatedAt)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, stripe_customer)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
+
+}
+
 func (obj *pgxcockroachImpl) All_ChangeHistory_By_UserId_OrderBy_Desc_Timestamp(ctx context.Context,
 	change_history_user_id ChangeHistory_UserId_Field) (
 	rows []*ChangeHistory, err error) {
@@ -32405,6 +32791,57 @@ func (obj *pgxcockroachImpl) Get_PeerIdentity_LeafSerialNumber_By_NodeId(ctx con
 		return (*LeafSerialNumber_Row)(nil), obj.makeErr(err)
 	}
 	return row, nil
+
+}
+
+func (obj *pgxcockroachImpl) All_PeerIdentity_Chain_By_NodeId_In(ctx context.Context,
+	peer_identity_node_id_in [][]byte) (
+	rows []*Chain_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __in_0 = &__sqlbundle_Hole{SQL: __sqlbundle_Literal("peer_identities.node_id")}
+
+	var __embed_stmt = __sqlbundle_Literals{Join: "", SQLs: []__sqlbundle_SQL{__sqlbundle_Literal("SELECT peer_identities.chain FROM peer_identities WHERE "), __in_0}}
+
+	var __values []any
+	{
+		__in_sql, __in_values := obj.InClause(__in_0.SQL.Render(), peer_identity_node_id_in)
+		__in_0.SQL = __sqlbundle_Literal(__in_sql)
+		__values = append(__values, __in_values...)
+	}
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*Chain_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				row := &Chain_Row{}
+				err = __rows.Scan(&row.Chain)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
 
 }
 
@@ -34817,6 +35254,31 @@ func (obj *pgxcockroachImpl) All_ProjectMember_By_MemberId(ctx context.Context,
 
 }
 
+func (obj *pgxcockroachImpl) Count_ProjectMember_By_ProjectId(ctx context.Context,
+	project_member_project_id ProjectMember_ProjectId_Field) (
+	count int64, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT COUNT(*) FROM project_members WHERE project_members.project_id = ?")
+
+	var __values []any
+	__values = append(__values, project_member_project_id.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	err = obj.queryRowContext(ctx, __stmt, __values...).Scan(&count)
+	if err != nil {
+		return 0, obj.makeErr(err)
+	}
+
+	return count, nil
+
+}
+
 func (obj *pgxcockroachImpl) Get_ProjectInvitation_By_ProjectId_And_Email(ctx context.Context,
 	project_invitation_project_id ProjectInvitation_ProjectId_Field,
 	project_invitation_email ProjectInvitation_Email_Field) (
@@ -36900,6 +37362,38 @@ func (obj *pgxcockroachImpl) All_AccountFreezeEvent_By_UserId(ctx context.Contex
 
 }
 
+func (obj *pgxcockroachImpl) Has_AccountFreezeEvent_By_UserId_And_Event_In(ctx context.Context,
+	account_freeze_event_user_id AccountFreezeEvent_UserId_Field,
+	account_freeze_event_event_in []int) (
+	has bool, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __in_0 = &__sqlbundle_Hole{SQL: __sqlbundle_Literal("account_freeze_events.event")}
+
+	var __embed_stmt = __sqlbundle_Literals{Join: "", SQLs: []__sqlbundle_SQL{__sqlbundle_Literal("SELECT EXISTS( SELECT 1 FROM account_freeze_events WHERE account_freeze_events.user_id = ? AND "), __in_0, __sqlbundle_Literal(" )")}}
+
+	var __values []any
+	__values = append(__values, account_freeze_event_user_id.value())
+	{
+		__in_sql, __in_values := obj.InClause(__in_0.SQL.Render(), account_freeze_event_event_in)
+		__in_0.SQL = __sqlbundle_Literal(__in_sql)
+		__values = append(__values, __in_values...)
+	}
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	err = obj.queryRowContext(ctx, __stmt, __values...).Scan(&has)
+	if err != nil {
+		return false, obj.makeErr(err)
+	}
+	return has, nil
+
+}
+
 func (obj *pgxcockroachImpl) Get_UserSettings_By_UserId(ctx context.Context,
 	user_settings_user_id UserSettings_UserId_Field) (
 	user_settings *UserSettings, err error) {
@@ -36922,6 +37416,78 @@ func (obj *pgxcockroachImpl) Get_UserSettings_By_UserId(ctx context.Context,
 		return (*UserSettings)(nil), obj.makeErr(err)
 	}
 	return user_settings, nil
+
+}
+
+func (obj *pgxcockroachImpl) Get_UserInfoByCustomerId(ctx context.Context,
+	stripe_customer_customer_id StripeCustomer_CustomerId_Field) (
+	row *Id_FullName_Email_Status_Kind_CreatedAt_TenantId_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT users.id, users.full_name, users.email, users.status, users.kind, users.created_at, users.tenant_id FROM users  JOIN stripe_customers ON users.id = stripe_customers.user_id WHERE stripe_customers.customer_id = ?")
+
+	var __values []any
+	__values = append(__values, stripe_customer_customer_id.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	row = &Id_FullName_Email_Status_Kind_CreatedAt_TenantId_Row{}
+	err = obj.queryRowContext(ctx, __stmt, __values...).Scan(&row.Id, &row.FullName, &row.Email, &row.Status, &row.Kind, &row.CreatedAt, &row.TenantId)
+	if err != nil {
+		return (*Id_FullName_Email_Status_Kind_CreatedAt_TenantId_Row)(nil), obj.makeErr(err)
+	}
+	return row, nil
+
+}
+
+func (obj *pgxcockroachImpl) All_UserEmailsForDeletion(ctx context.Context,
+	user_status User_Status_Field,
+	user_status_updated_at_less User_StatusUpdatedAt_Field,
+	user_kind User_Kind_Field) (
+	rows []*Email_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT users.email FROM users WHERE users.status = ? AND users.status_updated_at < ? AND (users.kind = ? OR users.final_invoice_generated = true)")
+
+	var __values []any
+	__values = append(__values, user_status.value(), user_status_updated_at_less.value(), user_kind.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*Email_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				row := &Email_Row{}
+				err = __rows.Scan(&row.Email)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
 
 }
 
@@ -41480,6 +42046,9 @@ type Methods interface {
 		coinpayments_transaction_user_id CoinpaymentsTransaction_UserId_Field) (
 		rows []*CoinpaymentsTransaction, err error)
 
+	All_ContainedNodeIds(ctx context.Context) (
+		rows []*NodeId_Row, err error)
+
 	All_Domain_Subdomain_By_ProjectId(ctx context.Context,
 		domain_project_id Domain_ProjectId_Field) (
 		rows []*Subdomain_Row, err error)
@@ -41528,6 +42097,10 @@ type Methods interface {
 		node_id_in [][]byte,
 		node_last_contact_success_greater Node_LastContactSuccess_Field) (
 		rows []*Id_Email_LastIpPort_Address_VettedAt_UnknownAuditSuspended_OfflineSuspended_Row, err error)
+
+	All_PeerIdentity_Chain_By_NodeId_In(ctx context.Context,
+		peer_identity_node_id_in [][]byte) (
+		rows []*Chain_Row, err error)
 
 	All_Project(ctx context.Context) (
 		rows []*Project, err error)
@@ -41639,6 +42212,12 @@ type Methods interface {
 	All_User(ctx context.Context) (
 		rows []*User, err error)
 
+	All_UserEmailsForDeletion(ctx context.Context,
+		user_status User_Status_Field,
+		user_status_updated_at_less User_StatusUpdatedAt_Field,
+		user_kind User_Kind_Field) (
+		rows []*Email_Row, err error)
+
 	All_User_By_NormalizedEmail(ctx context.Context,
 		user_normalized_email User_NormalizedEmail_Field) (
 		rows []*User, err error)
@@ -41658,6 +42237,10 @@ type Methods interface {
 
 	Count_BucketMetainfo_Name_By_ProjectId_And_ObjectLockEnabled_Equal_True(ctx context.Context,
 		bucket_metainfo_project_id BucketMetainfo_ProjectId_Field) (
+		count int64, err error)
+
+	Count_ProjectMember_By_ProjectId(ctx context.Context,
+		project_member_project_id ProjectMember_ProjectId_Field) (
 		count int64, err error)
 
 	Count_RepairQueue(ctx context.Context) (
@@ -42433,6 +43016,10 @@ type Methods interface {
 		tenant_whitelabel_config_tenant_id TenantWhitelabelConfig_TenantId_Field) (
 		tenant_whitelabel_config *TenantWhitelabelConfig, err error)
 
+	Get_UserInfoByCustomerId(ctx context.Context,
+		stripe_customer_customer_id StripeCustomer_CustomerId_Field) (
+		row *Id_FullName_Email_Status_Kind_CreatedAt_TenantId_Row, err error)
+
 	Get_UserSettings_By_UserId(ctx context.Context,
 		user_settings_user_id UserSettings_UserId_Field) (
 		user_settings *UserSettings, err error)
@@ -42483,6 +43070,11 @@ type Methods interface {
 	Get_WebappSession_By_Id(ctx context.Context,
 		webapp_session_id WebappSession_Id_Field) (
 		webapp_session *WebappSession, err error)
+
+	Has_AccountFreezeEvent_By_UserId_And_Event_In(ctx context.Context,
+		account_freeze_event_user_id AccountFreezeEvent_UserId_Field,
+		account_freeze_event_event_in []int) (
+		has bool, err error)
 
 	Has_BucketMetainfo_By_ProjectId_And_Name(ctx context.Context,
 		bucket_metainfo_project_id BucketMetainfo_ProjectId_Field,
@@ -42545,6 +43137,12 @@ type Methods interface {
 		storjscan_payment_to_address StorjscanPayment_ToAddress_Field,
 		limit int, offset int64) (
 		rows []*StorjscanPayment, err error)
+
+	Limited_StripeCustomersPage(ctx context.Context,
+		stripe_customer_user_id_greater StripeCustomer_UserId_Field,
+		stripe_customer_created_at_less StripeCustomer_CreatedAt_Field,
+		limit int, offset int64) (
+		rows []*StripeCustomer, err error)
 
 	Limited_User_Id_User_Email_User_FullName_By_Status(ctx context.Context,
 		user_status User_Status_Field,

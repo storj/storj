@@ -72,21 +72,11 @@ func (pm *projectMembers) UpdateRole(ctx context.Context, memberID, projectID uu
 }
 
 // GetTotalCountByProjectID is a method for getting total count of project members by projectID.
-func (pm *projectMembers) GetTotalCountByProjectID(ctx context.Context, projectID uuid.UUID) (count uint64, err error) {
+func (pm *projectMembers) GetTotalCountByProjectID(ctx context.Context, projectID uuid.UUID) (_ uint64, err error) {
 	defer mon.Task()(&ctx)(&err)
 
-	countQuery := pm.db.Rebind(`
-		SELECT COUNT(*)
-		FROM project_members
-		WHERE project_id = ?
-	`)
-
-	err = pm.db.QueryRowContext(ctx, countQuery, projectID[:]).Scan(&count)
-	if err != nil {
-		return 0, err
-	}
-
-	return count, nil
+	count, err := pm.db.Count_ProjectMember_By_ProjectId(ctx, dbx.ProjectMember_ProjectId(projectID[:]))
+	return uint64(count), err
 }
 
 // GetPagedWithInvitationsByProjectID is a method for querying project members and invitations from the database by projectID, offset and limit.

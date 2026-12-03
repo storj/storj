@@ -280,6 +280,11 @@ read all (
 	where project_member.member_id = ?
 )
 
+read count (
+	select project_member
+	where project_member.project_id = ?
+)
+
 // project_invitation contains info for pending project member invitations.
 model project_invitation (
 	key project_id email

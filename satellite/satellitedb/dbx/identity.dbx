@@ -27,6 +27,11 @@ read one (
 	where  peer_identity.node_id = ?
 )
 
+read all (
+	select peer_identity.chain
+	where  peer_identity.node_id in ?
+)
+
 model revocation (
 	key revoked
 	field revoked blob

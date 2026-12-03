@@ -120,22 +120,25 @@ func (users *users) Get(ctx context.Context, id uuid.UUID) (_ *console.User, err
 func (users *users) GetByCustomerID(ctx context.Context, customerID string) (_ *console.UserInfo, err error) {
 	defer mon.Task()(&ctx)(&err)
 
-	query := `
-		SELECT u.id, u.full_name, u.email, u.status, u.kind, u.created_at, u.tenant_id
-		FROM users AS u
-		WHERE u.id = (SELECT user_id FROM stripe_customers WHERE customer_id = ?);
-	`
-	row := users.db.QueryRowContext(ctx, users.db.Rebind(query), customerID)
-	if row.Err() != nil {
-		return nil, Error.Wrap(row.Err())
-	}
-	var usr console.UserInfo
-	err = row.Scan(&usr.ID, &usr.FullName, &usr.Email, &usr.Status, &usr.Kind, &usr.CreatedAt, &usr.TenantID)
+	row, err := users.db.Get_UserInfoByCustomerId(ctx, dbx.StripeCustomer_CustomerId(customerID))
 	if err != nil {
 		return nil, Error.Wrap(err)
 	}
 
-	return &usr, nil
+	id, err := uuid.FromBytes(row.Id)
+	if err != nil {
+		return nil, Error.Wrap(err)
+	}
+
+	return &console.UserInfo{
+		ID:        id,
+		FullName:  row.FullName,
+		Email:     row.Email,
+		Status:    console.UserStatus(row.Status),
+		Kind:      console.UserKind(row.Kind),
+		CreatedAt: row.CreatedAt,
+		TenantID:  row.TenantId,
+	}, nil
 }
 
 // GetExpiredFreeTrialsAfter is a method for querying users that are in free trial from the database with trial expiry (after)
@@ -568,31 +571,19 @@ func (users *users) GetExpiresBeforeWithStatus(ctx context.Context, notification
 func (users *users) GetEmailsForDeletion(ctx context.Context, statusUpdatedBefore time.Time) (emails []string, err error) {
 	defer mon.Task()(&ctx)(&err)
 
-	rows, err := users.db.QueryContext(ctx, users.db.Rebind(`
-		SELECT email
-		FROM users
-		WHERE status = ?
-			AND status_updated_at < ?
-			AND (kind = ? OR final_invoice_generated = true)
-	`), console.UserRequestedDeletion, statusUpdatedBefore, console.FreeUser)
+	rows, err := users.db.All_UserEmailsForDeletion(ctx,
+		dbx.User_Status(int(console.UserRequestedDeletion)),
+		dbx.User_StatusUpdatedAt(statusUpdatedBefore),
+		dbx.User_Kind(int(console.FreeUser)))
 	if err != nil {
 		return nil, err
 	}
 
-	defer func() { err = errs.Combine(err, rows.Close()) }()
-
-	for rows.Next() {
-		var email string
-
-		err = rows.Scan(&email)
-		if err != nil {
-			return nil, err
-		}
-
-		emails = append(emails, email)
+	for _, row := range rows {
+		emails = append(emails, row.Email)
 	}
 
-	return emails, rows.Err()
+	return emails, nil
 }
 
 // GetUnverifiedNeedingReminder returns users in need of a reminder to verify their email.

@@ -377,6 +377,12 @@ read all (
 	where account_freeze_event.user_id = ?
 )
 
+read has (
+	select account_freeze_event
+	where account_freeze_event.user_id = ?
+	where account_freeze_event.event in ?
+)
+
 update account_freeze_event (
 	where account_freeze_event.user_id = ?
 	where account_freeze_event.event = ?
@@ -426,3 +432,19 @@ read one (
 )
 
 update user_settings ( where user_settings.user_id = ? )
+
+read one (
+	select user.id user.full_name user.email user.status user.kind user.created_at user.tenant_id
+	join user.id = stripe_customer.user_id
+	where stripe_customer.customer_id = ?
+	suffix user_info_by_customer_id
+)
+
+// emails of users whose deletion was requested and that can be deleted.
+read all (
+	select user.email
+	where user.status = ?
+	where user.status_updated_at < ?
+	where ( user.kind = ?, user.final_invoice_generated = true )
+	suffix user_emails_for_deletion
+)

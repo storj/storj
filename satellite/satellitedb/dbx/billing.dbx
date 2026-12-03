@@ -396,3 +396,11 @@ read all (
 delete storjscan_payment (
 	where storjscan_payment.status = ?
 )
+
+read limitoffset (
+	select stripe_customer
+	where stripe_customer.user_id > ?
+	where stripe_customer.created_at < ?
+	orderby asc stripe_customer.user_id
+	suffix stripe_customers_page
+)

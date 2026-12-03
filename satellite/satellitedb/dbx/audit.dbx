@@ -42,6 +42,12 @@ read first (
 	orderby ( asc reverification_audits.stream_id, asc reverification_audits.position )
 )
 
+read all (
+	select reverification_audits.node_id
+	groupby reverification_audits.node_id
+	suffix contained_node_ids
+)
+
 create reverification_audits ()
 
 delete reverification_audits (

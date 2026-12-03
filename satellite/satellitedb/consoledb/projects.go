@@ -210,18 +210,15 @@ func (projects *projects) GetSalt(ctx context.Context, id uuid.UUID) (salt []byt
 
 // GetEncryptedPassphrase gets the encrypted passphrase of this project.
 // NB: projects that don't have satellite managed encryption will not have this.
-func (projects *projects) GetEncryptedPassphrase(ctx context.Context, id uuid.UUID) (encPassphrase []byte, keyID *int, err error) {
+func (projects *projects) GetEncryptedPassphrase(ctx context.Context, id uuid.UUID) (_ []byte, _ *int, err error) {
 	defer mon.Task()(&ctx)(&err)
 
-	// TODO: add method to DBX after DB freeze is over.
+	row, err := projects.db.Get_Project_PassphraseEnc_Project_PassphraseEncKeyId_By_Id(ctx, dbx.Project_Id(id[:]))
+	if err != nil {
+		return nil, nil, err
+	}
 
-	err = projects.db.QueryRowContext(ctx, projects.db.Rebind(`
-		SELECT passphrase_enc, passphrase_enc_key_id
-		FROM projects
-		WHERE id = ?
-	`), id).Scan(&encPassphrase, &keyID)
-
-	return encPassphrase, keyID, err
+	return row.PassphraseEnc, row.PassphraseEncKeyId, nil
 }
 
 // GetByPublicID is a method for querying project from the database by public_id.
