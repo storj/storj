@@ -54,6 +54,11 @@ type commitObjectTransactionAdapter interface {
 	// precommitDeleteExactObject deletes the exact object and segments.
 	// It does not check object lock constraints.
 	precommitDeleteExactObject(ctx context.Context, stream ObjectStream) (err error)
+	// precommitDeleteExactObjectAtCommit deletes the exact object and segments like
+	// precommitDeleteExactObject, for an operation that writes nothing after the deletion. On
+	// databases that queue writes, the deletion is sent with the transaction's COMMIT, which
+	// saves a round trip.
+	precommitDeleteExactObjectAtCommit(ctx context.Context, stream ObjectStream) (err error)
 	// precommitDeleteExactSegments deletes the segments under specific stream id.
 	// It does not check object lock constraints.
 	precommitDeleteExactSegments(ctx context.Context, streamID uuid.UUID) (err error)
@@ -588,23 +593,27 @@ func (ptx *postgresTransactionAdapter) precommitDeleteExactSegments(ctx context.
 func (ptx *postgresTransactionAdapter) precommitDeleteExactObject(ctx context.Context, opts ObjectStream) (err error) {
 	defer mon.Task()(&ctx)(&err)
 
+	// One statement, which costs one round trip rather than two.
 	_, err = ptx.tx.ExecContext(ctx, `
-		DELETE FROM objects
-		WHERE (project_id, bucket_name, object_key, version) = ($1, $2, $3, $4)
+		WITH deleted_objects AS (
+			DELETE FROM objects
+			WHERE (project_id, bucket_name, object_key, version) = ($1, $2, $3, $4)
+			RETURNING stream_id
+		)
+		DELETE FROM segments
+		WHERE stream_id IN (SELECT stream_id FROM deleted_objects)
 	`, opts.ProjectID, opts.BucketName, opts.ObjectKey, opts.Version)
 	if err != nil {
 		return Error.Wrap(err)
 	}
 
-	_, err = ptx.tx.ExecContext(ctx, `
-		DELETE FROM segments
-		WHERE stream_id = $1
-	`, opts.StreamID)
-	if err != nil {
-		return Error.Wrap(err)
-	}
-
 	return nil
+}
+
+// precommitDeleteExactObjectAtCommit is precommitDeleteExactObject on Postgres, which doesn't
+// queue writes.
+func (ptx *postgresTransactionAdapter) precommitDeleteExactObjectAtCommit(ctx context.Context, opts ObjectStream) (err error) {
+	return ptx.precommitDeleteExactObject(ctx, opts)
 }
 
 func (tx *tidbTransactionAdapter) precommitDeleteExactSegments(ctx context.Context, streamID uuid.UUID) (err error) {
@@ -640,6 +649,23 @@ func (tx *tidbTransactionAdapter) precommitDeleteExactObject(ctx context.Context
 	if err != nil {
 		return Error.Wrap(err)
 	}
+
+	return nil
+}
+
+// precommitDeleteExactObjectAtCommit queues the deletes, which are sent with the transaction's
+// COMMIT, like the deletes of DeleteObjectLastCommitted's unconditional paths.
+func (tx *tidbTransactionAdapter) precommitDeleteExactObjectAtCommit(ctx context.Context, opts ObjectStream) (err error) {
+	defer mon.Task()(&ctx)(&err)
+
+	tx.tx.EnqueueExec(`
+		DELETE FROM objects
+		WHERE (project_id, bucket_name, object_key, version) = (?, ?, ?, ?)
+	`, opts.ProjectID, opts.BucketName, opts.ObjectKey, opts.Version)
+	tx.tx.EnqueueExec(`
+		DELETE FROM segments
+		WHERE stream_id = ?
+	`, opts.StreamID)
 
 	return nil
 }
@@ -901,6 +927,9 @@ type precommitDeleteUnversioned struct {
 	DisallowDelete     bool
 	BypassGovernance   bool
 	DeleteOnlySegments bool
+	// AtCommit says that the operation writes nothing after the deletion (see
+	// precommitDeleteExactObjectAtCommit).
+	AtCommit bool
 }
 
 func commonPrecommitDeleteUnversioned(ctx context.Context, adapter TransactionAdapter, query *PrecommitInfo, metrics *commitMetrics, opts precommitDeleteUnversioned) (err error) {
@@ -919,9 +948,10 @@ func commonPrecommitDeleteUnversioned(ctx context.Context, adapter TransactionAd
 	retention.Mode = query.Unversioned.RetentionMode.Mode
 	retention.RetainUntil = query.Unversioned.RetainUntil.Time
 
-	// If the object has a legal hold and retention, we also cannot commit.
+	// If the object has a legal hold and retention, we also cannot commit. Invalid retention is
+	// treated as protecting the object.
 	if err = retention.Verify(); err != nil {
-		return Error.Wrap(err)
+		return ErrObjectLock.Wrap(err)
 	}
 	switch {
 	case query.Unversioned.RetentionMode.LegalHold:
@@ -936,7 +966,11 @@ func commonPrecommitDeleteUnversioned(ctx context.Context, adapter TransactionAd
 		}
 	} else {
 		// delete the previous unversioned object
-		if err := adapter.precommitDeleteExactObject(ctx, ObjectStream{
+		deleteExactObject := adapter.precommitDeleteExactObject
+		if opts.AtCommit {
+			deleteExactObject = adapter.precommitDeleteExactObjectAtCommit
+		}
+		if err := deleteExactObject(ctx, ObjectStream{
 			ProjectID:  query.ProjectID,
 			BucketName: query.BucketName,
 			ObjectKey:  query.ObjectKey,

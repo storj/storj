@@ -60,6 +60,8 @@ type PrecommitQuery struct {
 	// AlsoLock are other locations that the transaction writes to, besides the location of
 	// ObjectStream, which are locked with it on databases that lock locations.
 	AlsoLock []ObjectLocation
+	// ExcludeHighestVersion skips the highest version, for an operation that doesn't add one.
+	ExcludeHighestVersion bool
 	// Conditional is whether the operation is conditional on the object's latest version
 	// (If-Match or If-None-Match), which needs to read the version that's latest when the
 	// operation commits.
@@ -113,8 +115,8 @@ type PrecommitInfo struct {
 	FullUnversioned *RawObject
 }
 
-// verifyIfMatch checks the condition of a write against the object's highest version that's
-// committed or a delete marker, which the query returns with HighestVisible.
+// verifyIfMatch checks the condition of a write or deletion against the object's highest version
+// that's committed or a delete marker, which the query returns with HighestVisible.
 func (info *PrecommitInfo) verifyIfMatch(ifMatch IfMatch) error {
 	switch {
 	case ifMatch.IsZero():
@@ -208,7 +210,7 @@ func (ptx *postgresTransactionAdapter) precommitQuery(ctx context.Context, opts 
 	}
 
 	// highest version
-	{
+	if !opts.ExcludeHighestVersion {
 		err := ptx.tx.QueryRowContext(ctx, `
 			SELECT version
 			FROM objects
@@ -398,17 +400,20 @@ func (tx *tidbTransactionAdapter) precommitQuery(ctx context.Context, opts Preco
 	// the second transaction wait and re-read after the first one commits.
 	// TiDB pessimistic transactions take no gap locks, so this does not
 	// serialize commits to a location that has no rows yet.
-	queryHighest := dx.Query{
-		Statement: `
-			SELECT version
-			FROM objects
-			WHERE (project_id, bucket_name, object_key) = (?, ?, ?)
-				AND version > 0
-			ORDER BY version DESC
-			LIMIT 1
-			FOR UPDATE`,
-		Args: []any{opts.ProjectID, opts.BucketName, opts.ObjectKey},
-		Do:   dx.ScanRowOptional(&info.HighestVersion),
+	var queryHighest dx.Query
+	if !opts.ExcludeHighestVersion {
+		queryHighest = dx.Query{
+			Statement: `
+				SELECT version
+				FROM objects
+				WHERE (project_id, bucket_name, object_key) = (?, ?, ?)
+					AND version > 0
+				ORDER BY version DESC
+				LIMIT 1
+				FOR UPDATE`,
+			Args: []any{opts.ProjectID, opts.BucketName, opts.ObjectKey},
+			Do:   dx.ScanRowOptional(&info.HighestVersion),
+		}
 	}
 
 	var pending PrecommitPendingObject

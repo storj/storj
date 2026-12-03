@@ -35,6 +35,21 @@ type DeleteObjects struct {
 type DeleteObjectsItem struct {
 	ObjectKey       ObjectKey
 	StreamVersionID StreamVersionID
+
+	// IfMatch makes deleting the latest version conditional, like DeleteObjectLastCommitted's.
+	// StreamVersionID must be zero with it.
+	IfMatch IfMatch
+}
+
+// deleteObjectsKey identifies the version that a DeleteObjects item deletes, whatever its condition.
+type deleteObjectsKey struct {
+	ObjectKey       ObjectKey
+	StreamVersionID StreamVersionID
+}
+
+// key returns the version that item deletes.
+func (item DeleteObjectsItem) key() deleteObjectsKey {
+	return deleteObjectsKey{ObjectKey: item.ObjectKey, StreamVersionID: item.StreamVersionID}
 }
 
 // Verify verifies bucket object deletion request fields.
@@ -60,6 +75,9 @@ func (opts DeleteObjects) Verify() error {
 		if !item.StreamVersionID.IsZero() && version == 0 {
 			return ErrInvalidRequest.New("Items[%d].StreamVersionID invalid: version is %v", i, version)
 		}
+		if !item.IfMatch.IsZero() && !item.StreamVersionID.IsZero() {
+			return ErrInvalidRequest.New("Items[%d]: a condition must not be set with StreamVersionID", i)
+		}
 	}
 	return nil
 }
@@ -74,6 +92,7 @@ type DeleteObjectsResult struct {
 type DeleteObjectsResultItem struct {
 	ObjectKey                ObjectKey
 	RequestedStreamVersionID StreamVersionID
+	RequestedIfMatch         IfMatch
 
 	Removed *DeleteObjectsInfo
 	Marker  *DeleteObjectsInfo
@@ -123,6 +142,7 @@ func (db *DB) DeleteObjects(ctx context.Context, opts DeleteObjects) (result Del
 			Versioned:     opts.Versioned,
 			Suspended:     opts.Suspended,
 			ObjectLock:    opts.ObjectLock,
+			IfMatch:       resultItem.RequestedIfMatch,
 			TransmitEvent: opts.TransmitEvent,
 		})
 
@@ -144,7 +164,7 @@ func (db *DB) DeleteObjects(ctx context.Context, opts DeleteObjects) (result Del
 				// Handle the case where an object was specified twice in the deletion request:
 				// once with a version omitted and once with a version set. We must ensure that
 				// when the object is deleted, both result items that reference it are updated.
-				if i, ok := processedOpts.resultsIndices[DeleteObjectsItem{
+				if i, ok := processedOpts.resultsIndices[deleteObjectsKey{
 					ObjectKey:       resultItem.ObjectKey,
 					StreamVersionID: sv,
 				}]; ok {
@@ -173,6 +193,9 @@ func (db *DB) DeleteObjects(ctx context.Context, opts DeleteObjects) (result Del
 			case ErrObjectNotFound.Has(err):
 				// No object was found to delete, which is reported like any missing object.
 				err = nil
+			case ErrFailedPrecondition.Has(err):
+				resultItem.Status = storj.DeleteObjectsStatusPreconditionFailed
+				err = nil
 			default:
 				return result, err
 			}
@@ -191,7 +214,7 @@ func (db *DB) DeleteObjects(ctx context.Context, opts DeleteObjects) (result Del
 
 		if opts.Versioned || opts.Suspended {
 			// Prevent the removal of a delete marker that was added in a previous iteration.
-			if linkedItemIdx, ok := processedOpts.resultsIndices[DeleteObjectsItem{
+			if linkedItemIdx, ok := processedOpts.resultsIndices[deleteObjectsKey{
 				ObjectKey: resultItem.ObjectKey,
 			}]; ok {
 				marker := processedOpts.results[linkedItemIdx].Marker
@@ -248,16 +271,18 @@ func (db *DB) DeleteObjects(ctx context.Context, opts DeleteObjects) (result Del
 
 type deleteObjectsSetupInfo struct {
 	results            []DeleteObjectsResultItem
-	resultsIndices     map[DeleteObjectsItem]int
+	resultsIndices     map[deleteObjectsKey]int
 	lastCommittedCount int
 }
 
 // processResults returns data that (*Adapter).DeleteObjects implementations require for executing database queries.
 func (opts DeleteObjects) processResults() (info deleteObjectsSetupInfo) {
-	info.resultsIndices = make(map[DeleteObjectsItem]int, len(opts.Items))
+	// Like S3, only the first item for a version counts, so a condition on a later one is ignored.
+	info.resultsIndices = make(map[deleteObjectsKey]int, len(opts.Items))
 	for _, item := range opts.Items {
-		if _, exists := info.resultsIndices[item]; !exists {
-			info.resultsIndices[item] = -1
+		key := item.key()
+		if _, exists := info.resultsIndices[key]; !exists {
+			info.resultsIndices[key] = -1
 			if item.StreamVersionID.IsZero() {
 				info.lastCommittedCount++
 			}
@@ -272,12 +297,14 @@ func (opts DeleteObjects) processResults() (info deleteObjectsSetupInfo) {
 	// If an object is requested for deletion both by last committed and exact version
 	// request items, each result item should reflect the effects of processing its
 	// respective request item in isolation, so the order in which the request items
-	// are processed isn't significant.
+	// are processed isn't significant. Conditional items are the exception: like S3,
+	// they're checked against the latest version before exact version items delete it.
 
 	lastCommittedCounter := 0
 	versionedCounter := info.lastCommittedCount
 	for _, item := range opts.Items {
-		if info.resultsIndices[item] == -1 {
+		key := item.key()
+		if info.resultsIndices[key] == -1 {
 			counter := &lastCommittedCounter
 			if !item.StreamVersionID.IsZero() {
 				counter = &versionedCounter
@@ -285,8 +312,9 @@ func (opts DeleteObjects) processResults() (info deleteObjectsSetupInfo) {
 			info.results[*counter] = DeleteObjectsResultItem{
 				ObjectKey:                item.ObjectKey,
 				RequestedStreamVersionID: item.StreamVersionID,
+				RequestedIfMatch:         item.IfMatch,
 			}
-			info.resultsIndices[item] = *counter
+			info.resultsIndices[key] = *counter
 			*counter++
 		}
 	}

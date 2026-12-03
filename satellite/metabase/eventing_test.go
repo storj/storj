@@ -306,6 +306,48 @@ func TestBucketEventingOutboxWrites(t *testing.T) {
 			require.Equal(t, obj.ObjectKey, events[0].ObjectKey)
 		})
 
+		for _, tc := range bucketVersionings {
+			t.Run("DeleteObjectLastCommitted IfMatch "+tc.name, func(t *testing.T) {
+				defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+				obj := metabasetest.RandObjectStream()
+				var committed metabase.Object
+				if tc.versioned {
+					committed = metabasetest.CreateObjectVersioned(ctx, t, db, obj, 1)
+				} else {
+					committed = metabasetest.CreateObject(ctx, t, db, obj, 1)
+				}
+
+				result, err := db.DeleteObjectLastCommitted(ctx, metabase.DeleteObjectLastCommitted{
+					ObjectLocation: obj.Location(),
+					Versioned:      tc.versioned,
+					Suspended:      tc.suspended,
+					IfMatch:        metabase.IfMatch{StreamID: committed.StreamID},
+					TransmitEvent:  true,
+				})
+				require.NoError(t, err)
+
+				expected := metabase.BucketEvent{
+					EventName:      s3event.ObjectRemovedDelete.Name(),
+					ObjectStream:   committed.ObjectStream,
+					TotalPlainSize: committed.TotalPlainSize,
+				}
+				if tc.versioned || tc.suspended {
+					require.Len(t, result.Markers, 1)
+					// Like S3, a deletion that adds a delete marker only reports the marker, even
+					// when it also removes the null version of a bucket with versioning suspended.
+					expected = metabase.BucketEvent{
+						EventName:    s3event.ObjectRemovedDeleteMarkerCreated.Name(),
+						ObjectStream: result.Markers[0].ObjectStream,
+					}
+				}
+				if tc.suspended {
+					require.Len(t, result.Removed, 1)
+				}
+				metabasetest.VerifyBucketEvents{Expected: []metabase.BucketEvent{expected}}.Check(ctx, t, db)
+			})
+		}
+
 		t.Run("DeleteAllBucketObjects", func(t *testing.T) {
 			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
 

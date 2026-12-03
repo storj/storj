@@ -1414,58 +1414,14 @@ func TestDeleteObjectLastCommitted(t *testing.T) {
 			}.Check(ctx, t, db)
 		})
 
-		t.Run("Delete object with retention", func(t *testing.T) {
-			t.Run("Versioned", func(t *testing.T) {
-				test := func(t *testing.T, testCase metabasetest.ObjectLockDeletionTestCase) {
-					defer metabasetest.DeleteAll{}.Check(ctx, t, db)
-
-					object, segments := metabasetest.CreateTestObject{
-						BeginObjectExactVersion: &metabase.BeginObjectExactVersion{
-							ObjectStream: obj,
-							Encryption:   metabasetest.DefaultEncryption,
-							Retention:    testCase.Retention,
-							LegalHold:    testCase.LegalHold,
-						},
-					}.Run(ctx, t, db, obj, 1)
-
-					markerObjStream := obj
-					markerObjStream.Version = 0
-
-					deleted := metabasetest.DeleteObjectLastCommitted{
-						Opts: metabase.DeleteObjectLastCommitted{
-							ObjectLocation: obj.Location(),
-							ObjectLock: metabase.ObjectLockDeleteOptions{
-								Enabled:          true,
-								BypassGovernance: testCase.BypassGovernance,
-							},
-							Versioned: true,
-						},
-						Result: metabase.DeleteObjectResult{
-							Markers: []metabase.Object{{
-								ObjectStream: markerObjStream,
-								CreatedAt:    time.Now(),
-								Status:       metabase.DeleteMarkerVersioned,
-							}},
-						},
-					}.Check(ctx, t, db)
-
-					require.Greater(t, deleted.Markers[0].Version, object.Version)
-
-					metabasetest.Verify{
-						Objects:  metabasetest.ObjectsToRaw(object, deleted.Markers[0]),
-						Segments: metabasetest.SegmentsToRaw(segments),
-					}.Check(ctx, t, db)
-				}
-
-				metabasetest.ObjectLockDeletionTestRunner{
-					TestProtected: test,
-					TestRemovable: test,
-				}.Run(t)
-			})
-
-			t.Run("Suspended", func(t *testing.T) {
-				metabasetest.ObjectLockDeletionTestRunner{
-					TestProtected: func(t *testing.T, testCase metabasetest.ObjectLockDeletionTestCase) {
+		// A condition that holds doesn't change how a lock protects the object.
+		for _, cond := range []struct {
+			name    string
+			ifMatch metabase.IfMatch
+		}{{}, {name: " IfMatch *", ifMatch: metabase.IfMatch{Exists: true}}} {
+			t.Run("Delete object with retention"+cond.name, func(t *testing.T) {
+				t.Run("Versioned", func(t *testing.T) {
+					test := func(t *testing.T, testCase metabasetest.ObjectLockDeletionTestCase) {
 						defer metabasetest.DeleteAll{}.Check(ctx, t, db)
 
 						object, segments := metabasetest.CreateTestObject{
@@ -1477,130 +1433,185 @@ func TestDeleteObjectLastCommitted(t *testing.T) {
 							},
 						}.Run(ctx, t, db, obj, 1)
 
-						var errMsg string
-						if testCase.LegalHold {
-							errMsg = "object is protected by a legal hold"
-						} else {
-							errMsg = "object is protected by a retention period"
-						}
+						markerObjStream := obj
+						markerObjStream.Version = 0
 
-						metabasetest.DeleteObjectLastCommitted{
+						deleted := metabasetest.DeleteObjectLastCommitted{
 							Opts: metabase.DeleteObjectLastCommitted{
 								ObjectLocation: obj.Location(),
 								ObjectLock: metabase.ObjectLockDeleteOptions{
 									Enabled:          true,
 									BypassGovernance: testCase.BypassGovernance,
 								},
-								Suspended: true,
-							},
-							ErrClass: &metabase.ErrObjectLock,
-							ErrText:  errMsg,
-						}.Check(ctx, t, db)
-
-						metabasetest.Verify{
-							Objects:  []metabase.RawObject{metabase.RawObject(object)},
-							Segments: metabasetest.SegmentsToRaw(segments),
-						}.Check(ctx, t, db)
-					},
-					TestRemovable: func(t *testing.T, testCase metabasetest.ObjectLockDeletionTestCase) {
-						defer metabasetest.DeleteAll{}.Check(ctx, t, db)
-
-						object, _ := metabasetest.CreateObjectWithRetention(ctx, t, db, obj, 1, testCase.Retention)
-
-						markerObjStream := obj
-						markerObjStream.Version = 0
-
-						deleted := metabasetest.DeleteObjectLastCommitted{
-							Opts: metabase.DeleteObjectLastCommitted{
-								ObjectLocation: object.Location(),
-								ObjectLock: metabase.ObjectLockDeleteOptions{
-									Enabled:          true,
-									BypassGovernance: testCase.BypassGovernance,
-								},
-								Suspended: true,
+								IfMatch:   cond.ifMatch,
+								Versioned: true,
 							},
 							Result: metabase.DeleteObjectResult{
-								Removed: []metabase.Object{object},
 								Markers: []metabase.Object{{
 									ObjectStream: markerObjStream,
 									CreatedAt:    time.Now(),
-									Status:       metabase.DeleteMarkerUnversioned,
+									Status:       metabase.DeleteMarkerVersioned,
 								}},
-								DeletedSegmentCount: 1,
 							},
 						}.Check(ctx, t, db)
 
 						require.Greater(t, deleted.Markers[0].Version, object.Version)
 
 						metabasetest.Verify{
-							Objects: []metabase.RawObject{metabase.RawObject(deleted.Markers[0])},
-						}.Check(ctx, t, db)
-					},
-				}.Run(t)
-			})
-
-			t.Run("Unversioned", func(t *testing.T) {
-				metabasetest.ObjectLockDeletionTestRunner{
-					TestProtected: func(t *testing.T, testCase metabasetest.ObjectLockDeletionTestCase) {
-						defer metabasetest.DeleteAll{}.Check(ctx, t, db)
-
-						objStream := metabasetest.RandObjectStream()
-						object, segments := metabasetest.CreateTestObject{
-							BeginObjectExactVersion: &metabase.BeginObjectExactVersion{
-								ObjectStream: objStream,
-								Encryption:   metabasetest.DefaultEncryption,
-								Retention:    testCase.Retention,
-								LegalHold:    testCase.LegalHold,
-							},
-						}.Run(ctx, t, db, objStream, 1)
-
-						var errMsg string
-						if testCase.LegalHold {
-							errMsg = "object is protected by a legal hold"
-						} else {
-							errMsg = "object is protected by a retention period"
-						}
-
-						metabasetest.DeleteObjectLastCommitted{
-							Opts: metabase.DeleteObjectLastCommitted{
-								ObjectLocation: objStream.Location(),
-								ObjectLock: metabase.ObjectLockDeleteOptions{
-									Enabled:          true,
-									BypassGovernance: testCase.BypassGovernance,
-								},
-							},
-							ErrClass: &metabase.ErrObjectLock,
-							ErrText:  errMsg,
-						}.Check(ctx, t, db)
-
-						metabasetest.Verify{
-							Objects:  []metabase.RawObject{metabase.RawObject(object)},
+							Objects:  metabasetest.ObjectsToRaw(object, deleted.Markers[0]),
 							Segments: metabasetest.SegmentsToRaw(segments),
 						}.Check(ctx, t, db)
-					},
-					TestRemovable: func(t *testing.T, testCase metabasetest.ObjectLockDeletionTestCase) {
-						defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+					}
 
-						object, _ := metabasetest.CreateObjectWithRetention(ctx, t, db, obj, 1, testCase.Retention)
+					metabasetest.ObjectLockDeletionTestRunner{
+						TestProtected: test,
+						TestRemovable: test,
+					}.Run(t)
+				})
 
-						metabasetest.DeleteObjectLastCommitted{
-							Opts: metabase.DeleteObjectLastCommitted{
-								ObjectLocation: object.Location(),
-								ObjectLock: metabase.ObjectLockDeleteOptions{
-									Enabled:          true,
-									BypassGovernance: testCase.BypassGovernance,
+				t.Run("Suspended", func(t *testing.T) {
+					metabasetest.ObjectLockDeletionTestRunner{
+						TestProtected: func(t *testing.T, testCase metabasetest.ObjectLockDeletionTestCase) {
+							defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+							object, segments := metabasetest.CreateTestObject{
+								BeginObjectExactVersion: &metabase.BeginObjectExactVersion{
+									ObjectStream: obj,
+									Encryption:   metabasetest.DefaultEncryption,
+									Retention:    testCase.Retention,
+									LegalHold:    testCase.LegalHold,
 								},
-							},
-							Result: metabase.DeleteObjectResult{
-								Removed:             []metabase.Object{object},
-								DeletedSegmentCount: 1,
-							},
-						}.Check(ctx, t, db)
+							}.Run(ctx, t, db, obj, 1)
 
-						metabasetest.Verify{}.Check(ctx, t, db)
-					},
-				}.Run(t)
+							var errMsg string
+							if testCase.LegalHold {
+								errMsg = "object is protected by a legal hold"
+							} else {
+								errMsg = "object is protected by a retention period"
+							}
+
+							metabasetest.DeleteObjectLastCommitted{
+								Opts: metabase.DeleteObjectLastCommitted{
+									ObjectLocation: obj.Location(),
+									ObjectLock: metabase.ObjectLockDeleteOptions{
+										Enabled:          true,
+										BypassGovernance: testCase.BypassGovernance,
+									},
+									IfMatch:   cond.ifMatch,
+									Suspended: true,
+								},
+								ErrClass: &metabase.ErrObjectLock,
+								ErrText:  errMsg,
+							}.Check(ctx, t, db)
+
+							metabasetest.Verify{
+								Objects:  []metabase.RawObject{metabase.RawObject(object)},
+								Segments: metabasetest.SegmentsToRaw(segments),
+							}.Check(ctx, t, db)
+						},
+						TestRemovable: func(t *testing.T, testCase metabasetest.ObjectLockDeletionTestCase) {
+							defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+							object, _ := metabasetest.CreateObjectWithRetention(ctx, t, db, obj, 1, testCase.Retention)
+
+							markerObjStream := obj
+							markerObjStream.Version = 0
+
+							deleted := metabasetest.DeleteObjectLastCommitted{
+								Opts: metabase.DeleteObjectLastCommitted{
+									ObjectLocation: object.Location(),
+									ObjectLock: metabase.ObjectLockDeleteOptions{
+										Enabled:          true,
+										BypassGovernance: testCase.BypassGovernance,
+									},
+									IfMatch:   cond.ifMatch,
+									Suspended: true,
+								},
+								Result: metabase.DeleteObjectResult{
+									Removed: []metabase.Object{object},
+									Markers: []metabase.Object{{
+										ObjectStream: markerObjStream,
+										CreatedAt:    time.Now(),
+										Status:       metabase.DeleteMarkerUnversioned,
+									}},
+									DeletedSegmentCount: 1,
+								},
+							}.Check(ctx, t, db)
+
+							require.Greater(t, deleted.Markers[0].Version, object.Version)
+
+							metabasetest.Verify{
+								Objects: []metabase.RawObject{metabase.RawObject(deleted.Markers[0])},
+							}.Check(ctx, t, db)
+						},
+					}.Run(t)
+				})
+
+				t.Run("Unversioned", func(t *testing.T) {
+					metabasetest.ObjectLockDeletionTestRunner{
+						TestProtected: func(t *testing.T, testCase metabasetest.ObjectLockDeletionTestCase) {
+							defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+							objStream := metabasetest.RandObjectStream()
+							object, segments := metabasetest.CreateTestObject{
+								BeginObjectExactVersion: &metabase.BeginObjectExactVersion{
+									ObjectStream: objStream,
+									Encryption:   metabasetest.DefaultEncryption,
+									Retention:    testCase.Retention,
+									LegalHold:    testCase.LegalHold,
+								},
+							}.Run(ctx, t, db, objStream, 1)
+
+							var errMsg string
+							if testCase.LegalHold {
+								errMsg = "object is protected by a legal hold"
+							} else {
+								errMsg = "object is protected by a retention period"
+							}
+
+							metabasetest.DeleteObjectLastCommitted{
+								Opts: metabase.DeleteObjectLastCommitted{
+									ObjectLocation: objStream.Location(),
+									ObjectLock: metabase.ObjectLockDeleteOptions{
+										Enabled:          true,
+										BypassGovernance: testCase.BypassGovernance,
+									},
+									IfMatch: cond.ifMatch,
+								},
+								ErrClass: &metabase.ErrObjectLock,
+								ErrText:  errMsg,
+							}.Check(ctx, t, db)
+
+							metabasetest.Verify{
+								Objects:  []metabase.RawObject{metabase.RawObject(object)},
+								Segments: metabasetest.SegmentsToRaw(segments),
+							}.Check(ctx, t, db)
+						},
+						TestRemovable: func(t *testing.T, testCase metabasetest.ObjectLockDeletionTestCase) {
+							defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+							object, _ := metabasetest.CreateObjectWithRetention(ctx, t, db, obj, 1, testCase.Retention)
+
+							metabasetest.DeleteObjectLastCommitted{
+								Opts: metabase.DeleteObjectLastCommitted{
+									ObjectLocation: object.Location(),
+									ObjectLock: metabase.ObjectLockDeleteOptions{
+										Enabled:          true,
+										BypassGovernance: testCase.BypassGovernance,
+									},
+									IfMatch: cond.ifMatch,
+								},
+								Result: metabase.DeleteObjectResult{
+									Removed:             []metabase.Object{object},
+									DeletedSegmentCount: 1,
+								},
+							}.Check(ctx, t, db)
+
+							metabasetest.Verify{}.Check(ctx, t, db)
+						},
+					}.Run(t)
+				})
 			})
-		})
+		}
 	}, metabasetest.WithTimestampVersioning)
 }

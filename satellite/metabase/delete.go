@@ -615,6 +615,9 @@ type DeleteObjectLastCommitted struct {
 
 	ObjectLock ObjectLockDeleteOptions
 
+	// IfMatch makes the deletion conditional on the object's latest version.
+	IfMatch IfMatch
+
 	TransmitEvent bool
 }
 
@@ -636,13 +639,8 @@ func (db *DB) DeleteObjectLastCommitted(
 		return DeleteObjectResult{}, err
 	}
 
-	if opts.Suspended {
-		deleterMarkerStreamID, err := generateDeleteMarkerStreamID()
-		if err != nil {
-			return DeleteObjectResult{}, Error.Wrap(err)
-		}
-
-		return db.DeleteObjectLastCommittedSuspended(ctx, opts, deleterMarkerStreamID)
+	if opts.Suspended || !opts.IfMatch.IsZero() {
+		return db.deleteObjectLastCommittedInTx(ctx, opts)
 	}
 	if opts.Versioned {
 		// Instead of deleting we insert a deletion marker.
@@ -1013,46 +1011,102 @@ func (t *TiDBAdapter) deleteObjectLastCommittedPlainUsingObjectLock(ctx context.
 	return result, nil
 }
 
-// DeleteObjectLastCommittedSuspended deletes an object last committed version when opts.Suspended is true.
-func (db *DB) DeleteObjectLastCommittedSuspended(ctx context.Context, opts DeleteObjectLastCommitted, deleterMarkerStreamID uuid.UUID) (result DeleteObjectResult, err error) {
-	var marker Object
+// deleteObjectTransactionAdapter contains the transaction methods that conditional deletes need,
+// besides the ones that commits use.
+type deleteObjectTransactionAdapter interface {
+	// precommitEnqueueDeleteEvents queues the bucket events of a deletion that removed objects
+	// and inserted delete markers. Only TiDB supports bucket events. Like S3, a deletion that
+	// inserts a delete marker only reports the marker, even when it also removes the null version
+	// of a bucket with versioning suspended.
+	precommitEnqueueDeleteEvents(removed, markers []Object)
+}
+
+func (ptx *postgresTransactionAdapter) precommitEnqueueDeleteEvents(removed, markers []Object) {}
+
+func (tx *tidbTransactionAdapter) precommitEnqueueDeleteEvents(removed, markers []Object) {
+	if !tx.transmitEvent {
+		return
+	}
+	var events []BucketEvent
+	for _, marker := range markers {
+		events = append(events, BucketEvent{
+			EventName:    s3event.ObjectRemovedDeleteMarkerCreated.Name(),
+			ObjectStream: marker.ObjectStream,
+		})
+	}
+	if len(markers) == 0 {
+		for _, object := range removed {
+			events = append(events, BucketEvent{
+				EventName:      s3event.ObjectRemovedDelete.Name(),
+				ObjectStream:   object.ObjectStream,
+				TotalPlainSize: object.TotalPlainSize,
+			})
+		}
+	}
+	tx.enqueueBucketEvent(events...)
+}
+
+// deleteObjectLastCommittedInTx deletes an object's latest version in a transaction that queries
+// the object's location first: deletions conditional on that version (see
+// PrecommitInfo.verifyIfMatch), whatever the bucket's versioning, and unconditional ones in
+// buckets with versioning suspended. It removes the unversioned object when versioning is
+// disabled or suspended, and inserts a delete marker when versioning is enabled or suspended.
+func (db *DB) deleteObjectLastCommittedInTx(ctx context.Context, opts DeleteObjectLastCommitted) (result DeleteObjectResult, err error) {
+	defer mon.Task()(&ctx)(&err)
+
+	conditional := !opts.IfMatch.IsZero()
+	insertMarker := opts.Versioned || opts.Suspended
+
+	var markerStreamID uuid.UUID
+	if insertMarker {
+		markerStreamID, err = generateDeleteMarkerStreamID()
+		if err != nil {
+			return DeleteObjectResult{}, Error.Wrap(err)
+		}
+	}
+
 	var metrics commitMetrics
 	mainAdapter := db.ChooseAdapter(opts.ProjectID)
 	txBody := func(ctx context.Context, adapter TransactionAdapter) (err error) {
 		// Reset state in case the transaction is retried.
 		metrics = commitMetrics{}
 		result = DeleteObjectResult{}
-		marker = Object{
-			ObjectStream: ObjectStream{
-				ProjectID:  opts.ProjectID,
-				BucketName: opts.BucketName,
-				ObjectKey:  opts.ObjectKey,
-				StreamID:   deleterMarkerStreamID,
-			},
-			Status: DeleteMarkerUnversioned,
+
+		location := ObjectStream{
+			ProjectID:  opts.ProjectID,
+			BucketName: opts.BucketName,
+			ObjectKey:  opts.ObjectKey,
+			StreamID:   markerStreamID,
 		}
 
 		query, err := adapter.precommitQuery(ctx, PrecommitQuery{
-			ObjectStream:    marker.ObjectStream,
-			FullUnversioned: true,
-			HighestVisible:  true,
-			Pending:         false,
+			ObjectStream:          location,
+			ExcludeHighestVersion: !insertMarker,
+			FullUnversioned:       !opts.Versioned,
+			HighestVisible:        true,
+			Conditional:           conditional,
 		})
 		if err != nil {
 			return err
 		}
 
-		if query.HighestVersion == 0 || query.HighestVisible == 0 {
+		if conditional {
+			if err := query.verifyIfMatch(opts.IfMatch); err != nil {
+				return err
+			}
+		} else if query.HighestVersion == 0 || query.HighestVisible == 0 {
 			// an object didn't exist in the first place
 			return ErrObjectNotFound.New("unable to delete object")
 		}
 
-		if query.Unversioned != nil {
+		if !opts.Versioned && query.Unversioned != nil {
 			// When committing unversioned objects we need to delete any previous unversioned objects.
 			if err := commonPrecommitDeleteUnversioned(ctx, adapter, query, &metrics, precommitDeleteUnversioned{
 				DisallowDelete:     false,
 				BypassGovernance:   opts.ObjectLock.BypassGovernance,
 				DeleteOnlySegments: false,
+				// A delete marker is inserted after the deletion, which must come first.
+				AtCommit: !insertMarker,
 			}); err != nil {
 				return err
 			}
@@ -1062,28 +1116,48 @@ func (db *DB) DeleteObjectLastCommittedSuspended(ctx context.Context, opts Delet
 			metrics.DeletedSegmentCount = result.DeletedSegmentCount
 		}
 
-		marker.CreatedAt = time.Now()
-		marker.Version = nextVersion(0, query.HighestVersion, query.TimestampVersion, mainAdapter.Config().TestingTimestampVersioning)
+		if insertMarker {
+			marker := Object{
+				ObjectStream: location,
+				CreatedAt:    time.Now(),
+				Status:       DeleteMarkerVersioned,
+			}
+			if opts.Suspended {
+				marker.Status = DeleteMarkerUnversioned
+			}
+			marker.Version = nextVersion(0, query.HighestVersion, query.TimestampVersion, mainAdapter.Config().TestingTimestampVersioning)
 
-		err = adapter.precommitInsertObject(ctx, &marker, nil)
-		if err != nil {
-			return err
+			if err := adapter.precommitInsertObject(ctx, &marker, nil); err != nil {
+				return err
+			}
+
+			result.Markers = []Object{marker}
 		}
 
-		result.Markers = []Object{marker}
+		// TODO: queue the bucket events of unconditional deletions in buckets with versioning
+		// suspended too, which only conditional deletions do here so far.
+		if conditional {
+			adapter.precommitEnqueueDeleteEvents(result.Removed, result.Markers)
+		}
 
 		return nil
+	}
+
+	transactionTag := "delete-object-last-committed-suspended"
+	if conditional {
+		transactionTag = "delete-object-last-committed-if-match"
 	}
 	// On TiDB a concurrent writer can take the computed version between the
 	// precommit query and the marker insert; retrying the transaction
 	// recomputes the version.
 	err = retryVersionConflict(ctx, func(ctx context.Context) error {
 		return mainAdapter.WithTx(ctx, TransactionOptions{
-			TransactionTag: "delete-object-last-committed-suspended",
+			TransactionTag: transactionTag,
+			TransmitEvent:  conditional && opts.TransmitEvent,
 		}, txBody)
 	})
 	if err != nil {
-		if ErrObjectNotFound.Has(err) || ErrObjectLock.Has(err) {
+		if ErrFailedPrecondition.Has(err) || ErrObjectNotFound.Has(err) || ErrObjectLock.Has(err) {
 			return DeleteObjectResult{}, err
 		}
 		return DeleteObjectResult{}, Error.Wrap(err)

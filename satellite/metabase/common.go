@@ -840,8 +840,8 @@ func (i IfNoneMatch) All() bool {
 	return i[0] == "*"
 }
 
-// IfMatch makes a write conditional on the object's latest version that's committed or a
-// delete marker, which must be committed. With StreamID, it must also be the version with
+// IfMatch makes a write or deletion conditional on the object's latest version that's committed
+// or a delete marker, which must be committed. With StreamID, it must also be the version with
 // that stream ID. The satellite can't read ETags, so clients check an If-Match ETag themselves
 // and set the stream ID of the version they checked, which, unlike its version number, isn't
 // reused when an object is deleted and written again.

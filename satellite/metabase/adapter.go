@@ -187,6 +187,7 @@ type TransactionAdapter interface {
 	commitObjectWithSegmentsTransactionAdapter
 	copyObjectTransactionAdapter
 	moveObjectTransactionAdapter
+	deleteObjectTransactionAdapter
 }
 
 type postgresTransactionAdapter struct {

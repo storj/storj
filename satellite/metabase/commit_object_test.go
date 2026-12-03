@@ -24,6 +24,7 @@ import (
 	"storj.io/storj/satellite/metabase"
 	"storj.io/storj/satellite/metabase/metabasetest"
 	"storj.io/storj/satellite/metainfo"
+	"storj.io/storj/shared/tagsql"
 )
 
 func TestCommitObject_TimestampVersioning(t *testing.T) {
@@ -3181,6 +3182,16 @@ func TestConditionalWrites(t *testing.T) {
 	})
 }
 
+// bucketVersionings are the bucket versioning states that deletions behave differently in.
+var bucketVersionings = []struct {
+	name                 string
+	versioned, suspended bool
+}{
+	{name: "unversioned"},
+	{name: "versioned", versioned: true},
+	{name: "suspended", suspended: true},
+}
+
 func TestConditionalWritesIfMatch(t *testing.T) {
 	metabasetest.Run(t, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
 		// another returns a stream at the same location as obj, with a new stream ID and a
@@ -3438,12 +3449,357 @@ func TestConditionalWritesIfMatch(t *testing.T) {
 			}.Run(ctx, t, db)
 			requireLatest(t, copied)
 		})
+
+		for _, tc := range bucketVersionings {
+			t.Run("DeleteObjectLastCommitted "+tc.name, func(t *testing.T) {
+				defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+				var object metabase.Object
+				if tc.versioned {
+					object = metabasetest.CreateObjectVersioned(ctx, t, db, metabasetest.RandObjectStream(), 2)
+				} else {
+					object = metabasetest.CreateObject(ctx, t, db, metabasetest.RandObjectStream(), 2)
+				}
+
+				deleteObject := func(ifMatch uuid.UUID) metabasetest.DeleteObjectLastCommitted {
+					return metabasetest.DeleteObjectLastCommitted{
+						Opts: metabase.DeleteObjectLastCommitted{
+							ObjectLocation: object.Location(),
+							Versioned:      tc.versioned,
+							Suspended:      tc.suspended,
+							IfMatch:        metabase.IfMatch{StreamID: ifMatch},
+						},
+					}
+				}
+
+				step := deleteObject(testrand.UUID())
+				step.ErrClass = &metabase.ErrFailedPrecondition
+				step.Check(ctx, t, db)
+				requireLatest(t, object)
+
+				step = deleteObject(object.StreamID)
+				switch {
+				case tc.versioned:
+					step.Result = metabase.DeleteObjectResult{
+						Markers: []metabase.Object{markerAt(object.Location(), metabase.DeleteMarkerVersioned)},
+					}
+				case tc.suspended:
+					step.Result = metabase.DeleteObjectResult{
+						Removed:             []metabase.Object{object},
+						Markers:             []metabase.Object{markerAt(object.Location(), metabase.DeleteMarkerUnversioned)},
+						DeletedSegmentCount: 2,
+					}
+				default:
+					step.Result = metabase.DeleteObjectResult{Removed: []metabase.Object{object}, DeletedSegmentCount: 2}
+				}
+				result := step.Check(ctx, t, db)
+
+				if tc.versioned || tc.suspended {
+					// The latest version is now a delete marker, which never matches.
+					for _, streamID := range []uuid.UUID{result.Markers[0].StreamID, object.StreamID} {
+						step = deleteObject(streamID)
+						step.ErrClass = &metabase.ErrObjectNotFound
+						step.Check(ctx, t, db)
+					}
+				} else {
+					step = deleteObject(object.StreamID)
+					step.ErrClass = &metabase.ErrObjectNotFound
+					step.Check(ctx, t, db)
+					metabasetest.Verify{}.Check(ctx, t, db)
+				}
+				requireMissing(t, object.Location())
+			})
+		}
+
+		for _, tc := range bucketVersionings {
+			t.Run("DeleteObjectLastCommitted IfMatch * "+tc.name, func(t *testing.T) {
+				defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+				obj := metabasetest.RandObjectStream()
+				deleteExisting := func(errClass *errs.Class) metabasetest.DeleteObjectLastCommitted {
+					return metabasetest.DeleteObjectLastCommitted{
+						Opts: metabase.DeleteObjectLastCommitted{
+							ObjectLocation: obj.Location(),
+							Versioned:      tc.versioned,
+							Suspended:      tc.suspended,
+							IfMatch:        metabase.IfMatch{Exists: true},
+						},
+						ErrClass: errClass,
+					}
+				}
+
+				deleteExisting(&metabase.ErrObjectNotFound).Check(ctx, t, db)
+
+				var object metabase.Object
+				if tc.versioned {
+					object = metabasetest.CreateObjectVersioned(ctx, t, db, obj, 0)
+				} else {
+					object = metabasetest.CreateObject(ctx, t, db, obj, 0)
+				}
+
+				step := deleteExisting(nil)
+				switch {
+				case tc.versioned:
+					step.Result = metabase.DeleteObjectResult{
+						Markers: []metabase.Object{markerAt(object.Location(), metabase.DeleteMarkerVersioned)},
+					}
+				case tc.suspended:
+					step.Result = metabase.DeleteObjectResult{
+						Removed: []metabase.Object{object},
+						Markers: []metabase.Object{markerAt(object.Location(), metabase.DeleteMarkerUnversioned)},
+					}
+				default:
+					step.Result = metabase.DeleteObjectResult{Removed: []metabase.Object{object}}
+				}
+				step.Check(ctx, t, db)
+
+				// The latest version is now a delete marker, or there's none.
+				deleteExisting(&metabase.ErrObjectNotFound).Check(ctx, t, db)
+				if !tc.versioned && !tc.suspended {
+					metabasetest.Verify{}.Check(ctx, t, db)
+				}
+				requireMissing(t, object.Location())
+			})
+		}
+
+		for _, tc := range bucketVersionings {
+			t.Run("DeleteObjects "+tc.name, func(t *testing.T) {
+				defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+				projectID, bucketName := testrand.UUID(), metabase.BucketName(testrand.BucketName())
+				create := func() metabase.Object {
+					obj := metabasetest.RandObjectStream()
+					obj.ProjectID, obj.BucketName = projectID, bucketName
+					if tc.versioned {
+						return metabasetest.CreateObjectVersioned(ctx, t, db, obj, 0)
+					}
+					return metabasetest.CreateObject(ctx, t, db, obj, 0)
+				}
+				matching, mismatching := create(), create()
+
+				stale := testrand.UUID()
+				metabasetest.DeleteObjects{
+					Opts: metabase.DeleteObjects{
+						ProjectID:  projectID,
+						BucketName: bucketName,
+						Versioned:  tc.versioned,
+						Suspended:  tc.suspended,
+						Items:      []metabase.DeleteObjectsItem{{ObjectKey: mismatching.ObjectKey, IfMatch: metabase.IfMatch{StreamID: stale}}},
+					},
+					Result: metabase.DeleteObjectsResult{
+						Items: []metabase.DeleteObjectsResultItem{{
+							ObjectKey:        mismatching.ObjectKey,
+							RequestedIfMatch: metabase.IfMatch{StreamID: stale},
+							Status:           storj.DeleteObjectsStatusPreconditionFailed,
+						}},
+					},
+				}.Check(ctx, t, db)
+				requireLatest(t, mismatching)
+
+				item := metabase.DeleteObjectsResultItem{
+					ObjectKey:        matching.ObjectKey,
+					RequestedIfMatch: metabase.IfMatch{StreamID: matching.StreamID},
+					Status:           storj.DeleteObjectsStatusOK,
+				}
+				if !tc.versioned {
+					item.Removed = &metabase.DeleteObjectsInfo{
+						StreamVersionID:    matching.StreamVersionID(),
+						Status:             metabase.CommittedUnversioned,
+						CreatedAt:          matching.CreatedAt,
+						TotalEncryptedSize: matching.TotalEncryptedSize,
+					}
+				}
+				if tc.versioned || tc.suspended {
+					// The step leaves out the marker's stream ID and creation time.
+					item.Marker = &metabase.DeleteObjectsInfo{
+						StreamVersionID: metabase.NewStreamVersionID(matching.Version+1, uuid.UUID{}),
+						Status:          metabase.DeleteMarkerVersioned,
+					}
+					if tc.suspended {
+						item.Marker.Status = metabase.DeleteMarkerUnversioned
+					}
+				}
+				metabasetest.DeleteObjects{
+					Opts: metabase.DeleteObjects{
+						ProjectID:  projectID,
+						BucketName: bucketName,
+						Versioned:  tc.versioned,
+						Suspended:  tc.suspended,
+						Items:      []metabase.DeleteObjectsItem{{ObjectKey: matching.ObjectKey, IfMatch: metabase.IfMatch{StreamID: matching.StreamID}}},
+					},
+					Result: metabase.DeleteObjectsResult{Items: []metabase.DeleteObjectsResultItem{item}},
+				}.Check(ctx, t, db)
+				requireMissing(t, matching.Location())
+
+				if !tc.versioned && !tc.suspended {
+					metabasetest.Verify{Objects: []metabase.RawObject{metabase.RawObject(mismatching)}}.Check(ctx, t, db)
+				}
+			})
+		}
+
+		t.Run("DeleteObjects items for one key", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			deleteObjects := func(object metabase.Object, items ...metabase.DeleteObjectsItem) []metabase.DeleteObjectsResultItem {
+				result, err := db.DeleteObjects(ctx, metabase.DeleteObjects{
+					ProjectID:  object.ProjectID,
+					BucketName: object.BucketName,
+					Versioned:  true,
+					Items:      items,
+				})
+				require.NoError(t, err)
+				return result.Items
+			}
+
+			// Like S3, only the first item for the latest version counts.
+			object := metabasetest.CreateObjectVersioned(ctx, t, db, metabasetest.RandObjectStream(), 0)
+			stale := metabase.IfMatch{StreamID: testrand.UUID()}
+			results := deleteObjects(object,
+				metabase.DeleteObjectsItem{ObjectKey: object.ObjectKey, IfMatch: stale},
+				metabase.DeleteObjectsItem{ObjectKey: object.ObjectKey},
+			)
+			require.Len(t, results, 1)
+			require.Equal(t, stale, results[0].RequestedIfMatch)
+			require.Equal(t, storj.DeleteObjectsStatusPreconditionFailed, results[0].Status)
+			requireLatest(t, object)
+
+			results = deleteObjects(object,
+				metabase.DeleteObjectsItem{ObjectKey: object.ObjectKey},
+				metabase.DeleteObjectsItem{ObjectKey: object.ObjectKey, IfMatch: stale},
+			)
+			require.Len(t, results, 1)
+			require.Zero(t, results[0].RequestedIfMatch)
+			require.Equal(t, storj.DeleteObjectsStatusOK, results[0].Status)
+			require.NotNil(t, results[0].Marker)
+			requireMissing(t, object.Location())
+
+			// Like S3, a condition is checked against the latest version before an exact version
+			// item deletes it, whatever their order.
+			older := metabasetest.CreateObjectVersioned(ctx, t, db, metabasetest.RandObjectStream(), 0)
+			latest := metabasetest.CreateObjectVersioned(ctx, t, db, another(older.ObjectStream), 0)
+			results = deleteObjects(older,
+				metabase.DeleteObjectsItem{ObjectKey: older.ObjectKey, StreamVersionID: latest.StreamVersionID()},
+				metabase.DeleteObjectsItem{ObjectKey: older.ObjectKey, IfMatch: metabase.IfMatch{StreamID: older.StreamID}},
+			)
+			require.Len(t, results, 2)
+			for _, result := range results {
+				if result.RequestedIfMatch.IsZero() {
+					require.Equal(t, storj.DeleteObjectsStatusOK, result.Status)
+				} else {
+					require.Equal(t, storj.DeleteObjectsStatusPreconditionFailed, result.Status)
+				}
+			}
+			requireLatest(t, older)
+
+			// The condition matches the version that the other item deletes, so both succeed, and
+			// the delete marker is all that's left.
+			results = deleteObjects(older,
+				metabase.DeleteObjectsItem{ObjectKey: older.ObjectKey, StreamVersionID: older.StreamVersionID()},
+				metabase.DeleteObjectsItem{ObjectKey: older.ObjectKey, IfMatch: metabase.IfMatch{StreamID: older.StreamID}},
+			)
+			require.Len(t, results, 2)
+			for _, result := range results {
+				require.Equal(t, storj.DeleteObjectsStatusOK, result.Status)
+			}
+
+			objects, err := db.TestingAllObjects(ctx)
+			require.NoError(t, err)
+			var left []metabase.ObjectStatus
+			for _, object := range objects {
+				if object.Location() == older.Location() {
+					left = append(left, object.Status)
+				}
+			}
+			require.Equal(t, []metabase.ObjectStatus{metabase.DeleteMarkerVersioned}, left)
+		})
+
+		for _, tc := range bucketVersionings {
+			t.Run("DeleteObjectLastCommitted expired "+tc.name, func(t *testing.T) {
+				defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+				obj := metabasetest.RandObjectStream()
+				expiresAt := time.Now().Add(-time.Hour)
+				metabasetest.BeginObjectExactVersion{
+					Opts: metabase.BeginObjectExactVersion{
+						ObjectStream: obj,
+						Encryption:   metabasetest.DefaultEncryption,
+						ExpiresAt:    &expiresAt,
+					},
+				}.Check(ctx, t, db)
+				object := metabasetest.CommitObject{
+					Opts: metabase.CommitObject{ObjectStream: obj, ExpiresAt: &expiresAt, Versioned: tc.versioned},
+				}.Check(ctx, t, db)
+
+				// An expired version doesn't exist.
+				for _, ifMatch := range []metabase.IfMatch{{Exists: true}, {StreamID: object.StreamID}} {
+					metabasetest.DeleteObjectLastCommitted{
+						Opts: metabase.DeleteObjectLastCommitted{
+							ObjectLocation: object.Location(),
+							Versioned:      tc.versioned,
+							Suspended:      tc.suspended,
+							IfMatch:        ifMatch,
+						},
+						ErrClass: &metabase.ErrObjectNotFound,
+					}.Check(ctx, t, db)
+				}
+				metabasetest.Verify{Objects: []metabase.RawObject{metabase.RawObject(object)}}.Check(ctx, t, db)
+			})
+		}
+
+		t.Run("DeleteObjects invalid retention", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			object, _ := metabasetest.CreateObjectWithRetention(ctx, t, db, metabasetest.RandObjectStream(), 0, metabase.Retention{
+				Mode:        storj.ComplianceMode,
+				RetainUntil: time.Now().Add(time.Hour),
+			})
+			rawDB := db.ChooseAdapter(object.ProjectID).(interface{ UnderlyingDB() tagsql.DB }).UnderlyingDB()
+			_, err := rawDB.ExecContext(ctx, `UPDATE objects SET retain_until = NULL`)
+			require.NoError(t, err)
+
+			// Invalid retention protects the object, which fails the item rather than the batch.
+			result, err := db.DeleteObjects(ctx, metabase.DeleteObjects{
+				ProjectID:  object.ProjectID,
+				BucketName: object.BucketName,
+				Items:      []metabase.DeleteObjectsItem{{ObjectKey: object.ObjectKey, IfMatch: metabase.IfMatch{Exists: true}}},
+			})
+			require.NoError(t, err)
+			require.Len(t, result.Items, 1)
+			require.Equal(t, storj.DeleteObjectsStatusLocked, result.Items[0].Status)
+
+			// Reading the object fails on its retention, so it's counted instead.
+			var count int
+			require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM objects`).Scan(&count))
+			require.Equal(t, 1, count)
+		})
+
+		t.Run("DeleteObjects invalid", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			object := metabasetest.CreateObject(ctx, t, db, metabasetest.RandObjectStream(), 0)
+
+			metabasetest.DeleteObjects{
+				Opts: metabase.DeleteObjects{
+					ProjectID:  object.ProjectID,
+					BucketName: object.BucketName,
+					Items: []metabase.DeleteObjectsItem{{
+						ObjectKey:       object.ObjectKey,
+						StreamVersionID: object.StreamVersionID(),
+						IfMatch:         metabase.IfMatch{StreamID: object.StreamID},
+					}},
+				},
+				ErrClass: &metabase.ErrInvalidRequest,
+				ErrText:  "Items[0]: a condition must not be set with StreamVersionID",
+			}.Check(ctx, t, db)
+
+			metabasetest.Verify{Objects: []metabase.RawObject{metabase.RawObject(object)}}.Check(ctx, t, db)
+		})
 	})
 }
 
-// TestConditionalRace checks that conditional writes are atomic: operations that race for an
-// object behave as if they ran one at a time, so of those conditional on the same state, only one
-// succeeds, and none succeeds against a state that a concurrent write replaced.
+// TestConditionalRace checks that conditional writes and deletes are atomic: operations that race
+// for an object behave as if they ran one at a time, so of those conditional on the same state,
+// only one succeeds, and none succeeds against a state that a concurrent write replaced.
 //
 // Every write waits after reading the object's state, which makes the racing operations overlap.
 func TestConditionalRace(t *testing.T) {
@@ -3750,18 +4106,46 @@ func TestConditionalRace(t *testing.T) {
 				require.True(t, ok)
 				assert.Equal(t, unconditional.StreamID, object.StreamID, "the conditional commit committed after the unconditional one")
 			})
+		}
 
-			run(t, "CommitObject IfMatchStreamID against unconditional DeleteObjectLastCommitted"+suffix, func(t *testing.T) {
-				first := create(t, versioned)
+		for _, tc := range bucketVersionings {
+			suffix := " " + tc.name
+
+			// Deletions also race in buckets with versioning suspended, where they replace the
+			// object with a delete marker.
+
+			run(t, "DeleteObjectLastCommitted IfMatchStreamID against CommitObject"+suffix, func(t *testing.T) {
+				first := create(t, tc.versioned)
 				ops := []func() error{func() error {
 					_, err := db.DeleteObjectLastCommitted(ctx, metabase.DeleteObjectLastCommitted{
 						ObjectLocation: first.Location(),
-						Versioned:      versioned,
+						Versioned:      tc.versioned,
+						Suspended:      tc.suspended,
+						IfMatch:        metabase.IfMatch{StreamID: first.StreamID},
 					})
 					return err
 				}}
 				for _, stream := range pendings(t, first.ObjectStream, racers-1) {
-					ops = append(ops, commit(stream, versioned, first.StreamID, nil))
+					ops = append(ops, commit(stream, tc.versioned, first.StreamID, nil))
+				}
+				exactlyOne(t, race(ops...))
+			})
+
+			// Conditional operations against unconditional ones: the result must be one that the
+			// operations would have in some order, one at a time.
+
+			run(t, "CommitObject IfMatchStreamID against unconditional DeleteObjectLastCommitted"+suffix, func(t *testing.T) {
+				first := create(t, tc.versioned)
+				ops := []func() error{func() error {
+					_, err := db.DeleteObjectLastCommitted(ctx, metabase.DeleteObjectLastCommitted{
+						ObjectLocation: first.Location(),
+						Versioned:      tc.versioned,
+						Suspended:      tc.suspended,
+					})
+					return err
+				}}
+				for _, stream := range pendings(t, first.ObjectStream, racers-1) {
+					ops = append(ops, commit(stream, tc.versioned, first.StreamID, nil))
 				}
 				errs := race(ops...)
 				require.NoError(t, errs[0], "unconditional deletion")
