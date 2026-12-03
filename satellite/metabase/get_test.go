@@ -511,6 +511,14 @@ func TestGetObjectLastCommitted(t *testing.T) {
 				ErrClass: &metabase.ErrObjectNotFound,
 			}.Check(ctx, t, db)
 
+			metabasetest.GetObjectLastCommitted{
+				Opts: metabase.GetObjectLastCommitted{
+					ObjectLocation:      second.Location(),
+					IncludeDeleteMarker: true,
+				},
+				Result: result.Markers[0],
+			}.Check(ctx, t, db)
+
 			third := obj
 			third.Version = metabase.Version(10)
 			thirdObject := metabasetest.CreateObjectVersioned(ctx, t, db, third, 0)
@@ -528,6 +536,34 @@ func TestGetObjectLastCommitted(t *testing.T) {
 				metabase.RawObject(secondObject),
 				metabase.RawObject(thirdObject),
 			}}.Check(ctx, t, db)
+		})
+
+		t.Run("Get unversioned delete marker", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			metabasetest.CreateObject(ctx, t, db, obj, 0)
+
+			result, err := db.DeleteObjectLastCommitted(ctx, metabase.DeleteObjectLastCommitted{
+				ObjectLocation: location,
+				Suspended:      true,
+			})
+			require.NoError(t, err)
+			require.Len(t, result.Markers, 1)
+
+			metabasetest.GetObjectLastCommitted{
+				Opts: metabase.GetObjectLastCommitted{
+					ObjectLocation: location,
+				},
+				ErrClass: &metabase.ErrObjectNotFound,
+			}.Check(ctx, t, db)
+
+			metabasetest.GetObjectLastCommitted{
+				Opts: metabase.GetObjectLastCommitted{
+					ObjectLocation:      location,
+					IncludeDeleteMarker: true,
+				},
+				Result: result.Markers[0],
+			}.Check(ctx, t, db)
 		})
 
 		t.Run("Get latest copied object version with duplicate metadata", func(t *testing.T) {

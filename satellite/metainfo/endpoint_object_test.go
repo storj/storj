@@ -4947,6 +4947,17 @@ func TestEndpoint_Object_No_StorageNodes_Versioning(t *testing.T) {
 			require.Error(t, err)
 			require.True(t, errs2.IsRPC(err, rpcstatus.NotFound))
 
+			// include_delete_marker returns the latest delete marker instead.
+			getResponse, err := satelliteSys.API.Metainfo.Endpoint.GetObject(ctx, &pb.GetObjectRequest{
+				Header:              &pb.RequestHeader{ApiKey: apiKey},
+				Bucket:              []byte(bucketName),
+				EncryptedObjectKey:  []byte(objects[0].ObjectKey),
+				IncludeDeleteMarker: true,
+			})
+			require.NoError(t, err)
+			require.Equal(t, pb.Object_DELETE_MARKER_VERSIONED, getResponse.Object.Status)
+			require.Equal(t, response.Object.ObjectVersion, getResponse.Object.ObjectVersion)
+
 			// with version set we should get MethodNotAllowed error
 			_, err = satelliteSys.API.Metainfo.Endpoint.GetObject(ctx, &pb.GetObjectRequest{
 				Header:             &pb.RequestHeader{ApiKey: apiKey},
