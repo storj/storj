@@ -10,6 +10,7 @@ import (
 	"github.com/zeebo/errs"
 	"go.uber.org/zap/zaptest"
 
+	"storj.io/common/rpc/rpcstatus"
 	"storj.io/storj/satellite/metabase"
 	"storj.io/storj/satellite/metainfo"
 )
@@ -33,4 +34,7 @@ func TestEndpoint_ConvertMetabaseErr(t *testing.T) {
 		out := endpoint.ConvertMetabaseErr(tc.err)
 		assert.Equal(t, tc.expect, out.Error())
 	}
+
+	out := endpoint.ConvertMetabaseErr(metabase.ErrMethodNotAllowed.New("copying delete marker is not allowed"))
+	assert.Equal(t, rpcstatus.MethodNotAllowed, rpcstatus.Code(out))
 }
