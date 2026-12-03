@@ -68,6 +68,14 @@ read paged (
 	where storagenode_bandwidth_rollup.interval_start >= ?
 )
 
+read scalar (
+	select sum(storagenode_bandwidth_rollup.settled)
+	where storagenode_bandwidth_rollup.storagenode_id = ?
+	where storagenode_bandwidth_rollup.interval_start > ?
+	where storagenode_bandwidth_rollup.interval_start <= ?
+	suffix storagenode_settled_bandwidth
+)
+
 // storagenode_bandwidth_rollup_archive contains rolled up values for storagenode_bandwidth_rollup table.
 model storagenode_bandwidth_rollup_archive (
 	key    storagenode_id interval_start action

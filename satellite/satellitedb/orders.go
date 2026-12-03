@@ -260,21 +260,18 @@ func (db *ordersDB) TestGetBucketBandwidth(ctx context.Context, projectID uuid.U
 func (db *ordersDB) GetStorageNodeBandwidth(ctx context.Context, nodeID storj.NodeID, from, to time.Time) (_ int64, err error) {
 	defer mon.Task()(&ctx)(&err)
 
-	var sum int64
-
-	err = db.db.QueryRowContext(ctx, db.db.Rebind(`
-		SELECT COALESCE(SUM(settled), 0)
-		FROM storagenode_bandwidth_rollups
-		WHERE storagenode_id = ?
-			AND interval_start > ?
-			AND interval_start <= ?
-	`), nodeID, from.UTC(), to.UTC()).Scan(&sum)
-
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	row, err := db.db.Find_StoragenodeSettledBandwidth(ctx,
+		dbx.StoragenodeBandwidthRollup_StoragenodeId(nodeID.Bytes()),
+		dbx.StoragenodeBandwidthRollup_IntervalStart(from.UTC()),
+		dbx.StoragenodeBandwidthRollup_IntervalStart(to.UTC()))
+	if err != nil {
 		return 0, err
 	}
+	if row == nil || row.SUMSettled == nil {
+		return 0, nil
+	}
 
-	return sum, nil
+	return int64(*row.SUMSettled), nil
 }
 
 // UpdateBandwidthBatch updates bucket and project bandwidth rollups in the database.

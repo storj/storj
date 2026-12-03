@@ -151,36 +151,17 @@ func (storjscanPayments *storjscanPayments) ListWallet(ctx context.Context, wall
 func (storjscanPayments *storjscanPayments) LastBlocks(ctx context.Context, status payments.PaymentStatus) (_ map[int64]int64, err error) {
 	defer mon.Task()(&ctx)(&err)
 
-	query := `SELECT DISTINCT chain_id FROM storjscan_payments where status = ?`
-	rows, err := storjscanPayments.db.QueryContext(ctx, storjscanPayments.db.Rebind(query), string(status))
+	rows, err := storjscanPayments.db.All_StorjscanLastBlocks(ctx, dbx.StorjscanPayment_Status(string(status)))
 	if err != nil {
 		return nil, Error.Wrap(err)
 	}
-	defer func() {
-		err = errs.Combine(err, Error.Wrap(rows.Close()))
-	}()
 
-	var latestBlocks = make(map[int64]int64)
-	for rows.Next() {
-		var chainID int64
-		err = rows.Scan(&chainID)
-		if err != nil {
-			return nil, Error.Wrap(err)
+	latestBlocks := make(map[int64]int64, len(rows))
+	for _, row := range rows {
+		if row.MAXBlockNumber == nil {
+			continue
 		}
-		latestBlock, err := storjscanPayments.db.First_StorjscanPayment_BlockNumber_By_Status_And_ChainId_OrderBy_Desc_BlockNumber_Desc_LogIndex(
-			ctx, dbx.StorjscanPayment_Status(string(status)),
-			dbx.StorjscanPayment_ChainId(chainID))
-		if err != nil {
-			return nil, Error.Wrap(err)
-		}
-		if latestBlock == nil {
-			return nil, Error.Wrap(sql.ErrNoRows)
-		}
-		latestBlocks[chainID] = latestBlock.BlockNumber
-	}
-	err = rows.Err()
-	if err != nil {
-		return nil, Error.Wrap(rows.Err())
+		latestBlocks[row.ChainId] = *row.MAXBlockNumber
 	}
 	if len(latestBlocks) == 0 {
 		return nil, Error.Wrap(storjscan.ErrNoPayments)

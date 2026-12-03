@@ -14735,8 +14735,9 @@ type BandwidthLimit_UserSpecifiedBandwidthLimit_UsageLimit_UserSpecifiedUsageLim
 	BurstLimitDel               *int
 }
 
-type BlockNumber_Row struct {
-	BlockNumber int64
+type ChainId_MAXBlockNumber_Row struct {
+	ChainId        int64
+	MAXBlockNumber *int64
 }
 
 type CreatedBy_CreatedAt_Placement_Row struct {
@@ -14843,6 +14844,24 @@ type MaxBuckets_Row struct {
 
 type Metadata_Row struct {
 	Metadata []byte
+}
+
+type NodeId_COUNT_Row struct {
+	NodeId []byte
+	COUNT  int64
+}
+
+type NodeId_Distributed_Row struct {
+	NodeId      []byte
+	Distributed int64
+}
+
+type NodeId_SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row struct {
+	NodeId         []byte
+	SUMHeld        *int64
+	SUMDisposed    *int64
+	SUMPaid        *int64
+	SUMDistributed *int64
 }
 
 type ObjectLockEnabled_DefaultRetentionMode_DefaultRetentionDays_DefaultRetentionYears_Row struct {
@@ -14962,6 +14981,17 @@ type ProjectStorageLimit_ProjectBandwidthLimit_ProjectSegmentLimit_Row struct {
 
 type PublicId_Row struct {
 	PublicId []byte
+}
+
+type SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row struct {
+	SUMHeld        *int64
+	SUMDisposed    *int64
+	SUMPaid        *int64
+	SUMDistributed *int64
+}
+
+type SUMSettled_Row struct {
+	SUMSettled *uint64
 }
 
 type Salt_Row struct {
@@ -17380,6 +17410,62 @@ func (obj *pgxImpl) Paged_StoragenodeBandwidthRollup_By_StoragenodeId_And_Interv
 
 }
 
+func (obj *pgxImpl) Find_StoragenodeSettledBandwidth(ctx context.Context,
+	storagenode_bandwidth_rollup_storagenode_id StoragenodeBandwidthRollup_StoragenodeId_Field,
+	storagenode_bandwidth_rollup_interval_start_greater StoragenodeBandwidthRollup_IntervalStart_Field,
+	storagenode_bandwidth_rollup_interval_start_less_or_equal StoragenodeBandwidthRollup_IntervalStart_Field) (
+	row *SUMSettled_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT SUM(storagenode_bandwidth_rollups.settled) FROM storagenode_bandwidth_rollups WHERE storagenode_bandwidth_rollups.storagenode_id = ? AND storagenode_bandwidth_rollups.interval_start > ? AND storagenode_bandwidth_rollups.interval_start <= ? LIMIT 2")
+
+	var __values []any
+	__values = append(__values, storagenode_bandwidth_rollup_storagenode_id.value(), storagenode_bandwidth_rollup_interval_start_greater.value(), storagenode_bandwidth_rollup_interval_start_less_or_equal.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		row, err = func() (row *SUMSettled_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			if !__rows.Next() {
+				return nil, nil
+			}
+
+			row = &SUMSettled_Row{}
+			err = __rows.Scan(&row.SUMSettled)
+			if err != nil {
+				return nil, err
+			}
+
+			if __rows.Next() {
+				return nil, errTooManyRows
+			}
+
+			return row, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			if errors.Is(err, errTooManyRows) {
+				return nil, tooManyRows("StoragenodeSettledBandwidth")
+			}
+			return nil, obj.makeErr(err)
+		}
+		return row, nil
+	}
+
+}
+
 func (obj *pgxImpl) Paged_StoragenodeBandwidthRollupArchive_By_IntervalStart_GreaterOrEqual(ctx context.Context,
 	storagenode_bandwidth_rollup_archive_interval_start_greater_or_equal StoragenodeBandwidthRollupArchive_IntervalStart_Field,
 	limit int, start *Paged_StoragenodeBandwidthRollupArchive_By_IntervalStart_GreaterOrEqual_Continuation) (
@@ -18440,13 +18526,13 @@ func (obj *pgxImpl) All_StripecoinpaymentsInvoiceProjectRecord_By_ProjectId_In_A
 		panic("using DB when inside of a transaction")
 	}
 
-	var __in_0 = &__sqlbundle_Hole{}
+	var __in_0 = &__sqlbundle_Hole{SQL: __sqlbundle_Literal("stripecoinpayments_invoice_project_records.project_id")}
 
 	var __embed_stmt = __sqlbundle_Literals{Join: "", SQLs: []__sqlbundle_SQL{__sqlbundle_Literal("SELECT stripecoinpayments_invoice_project_records.id, stripecoinpayments_invoice_project_records.project_id, stripecoinpayments_invoice_project_records.storage, stripecoinpayments_invoice_project_records.egress, stripecoinpayments_invoice_project_records.objects, stripecoinpayments_invoice_project_records.segments, stripecoinpayments_invoice_project_records.period_start, stripecoinpayments_invoice_project_records.period_end, stripecoinpayments_invoice_project_records.state, stripecoinpayments_invoice_project_records.created_at FROM stripecoinpayments_invoice_project_records WHERE "), __in_0, __sqlbundle_Literal(" AND stripecoinpayments_invoice_project_records.period_start = ? AND stripecoinpayments_invoice_project_records.period_end = ? AND stripecoinpayments_invoice_project_records.state = ?")}}
 
 	var __values []any
 	{
-		__in_sql, __in_values := obj.InClause("stripecoinpayments_invoice_project_records.project_id", stripecoinpayments_invoice_project_record_project_id_in)
+		__in_sql, __in_values := obj.InClause(__in_0.SQL.Render(), stripecoinpayments_invoice_project_record_project_id_in)
 		__in_0.SQL = __sqlbundle_Literal(__in_sql)
 		__values = append(__values, __in_values...)
 	}
@@ -18704,42 +18790,39 @@ func (obj *pgxImpl) Limited_StorjscanPayment_By_ToAddress_OrderBy_Desc_ChainId_D
 
 }
 
-func (obj *pgxImpl) First_StorjscanPayment_BlockNumber_By_Status_And_ChainId_OrderBy_Desc_BlockNumber_Desc_LogIndex(ctx context.Context,
-	storjscan_payment_status StorjscanPayment_Status_Field,
-	storjscan_payment_chain_id StorjscanPayment_ChainId_Field) (
-	row *BlockNumber_Row, err error) {
+func (obj *pgxImpl) All_StorjscanLastBlocks(ctx context.Context,
+	storjscan_payment_status StorjscanPayment_Status_Field) (
+	rows []*ChainId_MAXBlockNumber_Row, err error) {
 	defer mon.Task()(&ctx)(&err)
 	if !obj.txn && txutil.IsInsideTx(ctx) {
 		panic("using DB when inside of a transaction")
 	}
 
-	var __embed_stmt = __sqlbundle_Literal("SELECT storjscan_payments.block_number FROM storjscan_payments WHERE storjscan_payments.status = ? AND storjscan_payments.chain_id = ? ORDER BY storjscan_payments.block_number DESC, storjscan_payments.log_index DESC LIMIT 1 OFFSET 0")
+	var __embed_stmt = __sqlbundle_Literal("SELECT storjscan_payments.chain_id, MAX(storjscan_payments.block_number) FROM storjscan_payments WHERE storjscan_payments.status = ? GROUP BY storjscan_payments.chain_id")
 
 	var __values []any
-	__values = append(__values, storjscan_payment_status.value(), storjscan_payment_chain_id.value())
+	__values = append(__values, storjscan_payment_status.value())
 
 	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
 	obj.logStmt(__stmt, __values...)
 
 	for {
-		row, err = func() (row *BlockNumber_Row, err error) {
+		rows, err = func() (rows []*ChainId_MAXBlockNumber_Row, err error) {
 			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
 			if err != nil {
 				return nil, err
 			}
 			defer closeRows(__rows, &err)
 
-			if !__rows.Next() {
-				return nil, nil
+			for __rows.Next() {
+				row := &ChainId_MAXBlockNumber_Row{}
+				err = __rows.Scan(&row.ChainId, &row.MAXBlockNumber)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
 			}
-
-			row = &BlockNumber_Row{}
-			err = __rows.Scan(&row.BlockNumber)
-			if err != nil {
-				return nil, err
-			}
-
-			return row, nil
+			return rows, nil
 		}()
 		if err != nil {
 			if obj.shouldRetry(err) {
@@ -18747,7 +18830,7 @@ func (obj *pgxImpl) First_StorjscanPayment_BlockNumber_By_Status_And_ChainId_Ord
 			}
 			return nil, obj.makeErr(err)
 		}
-		return row, nil
+		return rows, nil
 	}
 
 }
@@ -19151,13 +19234,13 @@ func (obj *pgxImpl) Count_Revocation_By_Revoked_In(ctx context.Context,
 		panic("using DB when inside of a transaction")
 	}
 
-	var __in_0 = &__sqlbundle_Hole{}
+	var __in_0 = &__sqlbundle_Hole{SQL: __sqlbundle_Literal("revocations.revoked")}
 
 	var __embed_stmt = __sqlbundle_Literals{Join: "", SQLs: []__sqlbundle_SQL{__sqlbundle_Literal("SELECT COUNT(*) FROM revocations WHERE "), __in_0}}
 
 	var __values []any
 	{
-		__in_sql, __in_values := obj.InClause("revocations.revoked", revocation_revoked_in)
+		__in_sql, __in_values := obj.InClause(__in_0.SQL.Render(), revocation_revoked_in)
 		__in_0.SQL = __sqlbundle_Literal(__in_sql)
 		__values = append(__values, __in_values...)
 	}
@@ -19183,13 +19266,13 @@ func (obj *pgxImpl) All_OnlineNodesForAuditAndRepair(ctx context.Context,
 		panic("using DB when inside of a transaction")
 	}
 
-	var __in_0 = &__sqlbundle_Hole{}
+	var __in_0 = &__sqlbundle_Hole{SQL: __sqlbundle_Literal("nodes.id")}
 
 	var __embed_stmt = __sqlbundle_Literals{Join: "", SQLs: []__sqlbundle_SQL{__sqlbundle_Literal("SELECT nodes.id, nodes.email, nodes.last_ip_port, nodes.address, nodes.vetted_at, nodes.unknown_audit_suspended, nodes.offline_suspended FROM nodes WHERE "), __in_0, __sqlbundle_Literal(" AND nodes.disqualified is NULL AND nodes.exit_finished_at is NULL AND nodes.last_contact_success > ?")}}
 
 	var __values []any
 	{
-		__in_sql, __in_values := obj.InClause("nodes.id", node_id_in)
+		__in_sql, __in_values := obj.InClause(__in_0.SQL.Render(), node_id_in)
 		__in_0.SQL = __sqlbundle_Literal(__in_sql)
 		__values = append(__values, __in_values...)
 	}
@@ -19235,13 +19318,13 @@ func (obj *pgxImpl) All_NodeAccountingInfo(ctx context.Context,
 		panic("using DB when inside of a transaction")
 	}
 
-	var __in_0 = &__sqlbundle_Hole{}
+	var __in_0 = &__sqlbundle_Hole{SQL: __sqlbundle_Literal("nodes.id")}
 
 	var __embed_stmt = __sqlbundle_Literals{Join: "", SQLs: []__sqlbundle_SQL{__sqlbundle_Literal("SELECT nodes.id, nodes.created_at, nodes.wallet, nodes.disqualified FROM nodes WHERE "), __in_0}}
 
 	var __values []any
 	{
-		__in_sql, __in_values := obj.InClause("nodes.id", node_id_in)
+		__in_sql, __in_values := obj.InClause(__in_0.SQL.Render(), node_id_in)
 		__in_0.SQL = __sqlbundle_Literal(__in_sql)
 		__values = append(__values, __in_values...)
 	}
@@ -19713,19 +19796,19 @@ func (obj *pgxImpl) All_LastIpPortByNodeTagNames(ctx context.Context,
 		panic("using DB when inside of a transaction")
 	}
 
-	var __in_0 = &__sqlbundle_Hole{}
-	var __in_1 = &__sqlbundle_Hole{}
+	var __in_0 = &__sqlbundle_Hole{SQL: __sqlbundle_Literal("node_tags.node_id")}
+	var __in_1 = &__sqlbundle_Hole{SQL: __sqlbundle_Literal("node_tags.name")}
 
 	var __embed_stmt = __sqlbundle_Literals{Join: "", SQLs: []__sqlbundle_SQL{__sqlbundle_Literal("SELECT nodes.id, nodes.last_ip_port FROM nodes  JOIN node_tags ON nodes.id = node_tags.node_id WHERE "), __in_0, __sqlbundle_Literal(" AND "), __in_1, __sqlbundle_Literal(" AND nodes.last_ip_port != '' AND nodes.last_ip_port is not NULL")}}
 
 	var __values []any
 	{
-		__in_sql, __in_values := obj.InClause("node_tags.node_id", node_tags_node_id_in)
+		__in_sql, __in_values := obj.InClause(__in_0.SQL.Render(), node_tags_node_id_in)
 		__in_0.SQL = __sqlbundle_Literal(__in_sql)
 		__values = append(__values, __in_values...)
 	}
 	{
-		__in_sql, __in_values := obj.InClause("node_tags.name", node_tags_name_in)
+		__in_sql, __in_values := obj.InClause(__in_1.SQL.Render(), node_tags_name_in)
 		__in_1.SQL = __sqlbundle_Literal(__in_sql)
 		__values = append(__values, __in_values...)
 	}
@@ -19921,6 +20004,248 @@ func (obj *pgxImpl) All_StoragenodePaystub_By_NodeId(ctx context.Context,
 
 }
 
+func (obj *pgxImpl) Find_StoragenodePaystubTotals(ctx context.Context,
+	storagenode_paystub_node_id StoragenodePaystub_NodeId_Field) (
+	row *SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT SUM(storagenode_paystubs.held), SUM(storagenode_paystubs.disposed), SUM(storagenode_paystubs.paid), SUM(storagenode_paystubs.distributed) FROM storagenode_paystubs WHERE storagenode_paystubs.node_id = ? LIMIT 2")
+
+	var __values []any
+	__values = append(__values, storagenode_paystub_node_id.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		row, err = func() (row *SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			if !__rows.Next() {
+				return nil, nil
+			}
+
+			row = &SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row{}
+			err = __rows.Scan(&row.SUMHeld, &row.SUMDisposed, &row.SUMPaid, &row.SUMDistributed)
+			if err != nil {
+				return nil, err
+			}
+
+			if __rows.Next() {
+				return nil, errTooManyRows
+			}
+
+			return row, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			if errors.Is(err, errTooManyRows) {
+				return nil, tooManyRows("StoragenodePaystubTotals")
+			}
+			return nil, obj.makeErr(err)
+		}
+		return row, nil
+	}
+
+}
+
+func (obj *pgxImpl) Find_StoragenodePaystubTotalsSince(ctx context.Context,
+	storagenode_paystub_node_id StoragenodePaystub_NodeId_Field,
+	storagenode_paystub_period_greater_or_equal StoragenodePaystub_Period_Field) (
+	row *SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT SUM(storagenode_paystubs.held), SUM(storagenode_paystubs.disposed), SUM(storagenode_paystubs.paid), SUM(storagenode_paystubs.distributed) FROM storagenode_paystubs WHERE storagenode_paystubs.node_id = ? AND storagenode_paystubs.period >= ? LIMIT 2")
+
+	var __values []any
+	__values = append(__values, storagenode_paystub_node_id.value(), storagenode_paystub_period_greater_or_equal.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		row, err = func() (row *SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			if !__rows.Next() {
+				return nil, nil
+			}
+
+			row = &SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row{}
+			err = __rows.Scan(&row.SUMHeld, &row.SUMDisposed, &row.SUMPaid, &row.SUMDistributed)
+			if err != nil {
+				return nil, err
+			}
+
+			if __rows.Next() {
+				return nil, errTooManyRows
+			}
+
+			return row, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			if errors.Is(err, errTooManyRows) {
+				return nil, tooManyRows("StoragenodePaystubTotalsSince")
+			}
+			return nil, obj.makeErr(err)
+		}
+		return row, nil
+	}
+
+}
+
+func (obj *pgxImpl) All_AllStoragenodePaystubTotals(ctx context.Context) (
+	rows []*NodeId_SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT storagenode_paystubs.node_id, SUM(storagenode_paystubs.held), SUM(storagenode_paystubs.disposed), SUM(storagenode_paystubs.paid), SUM(storagenode_paystubs.distributed) FROM storagenode_paystubs GROUP BY storagenode_paystubs.node_id")
+
+	var __values []any
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*NodeId_SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				row := &NodeId_SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row{}
+				err = __rows.Scan(&row.NodeId, &row.SUMHeld, &row.SUMDisposed, &row.SUMPaid, &row.SUMDistributed)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
+
+}
+
+func (obj *pgxImpl) All_AllStoragenodePaystubTotalsSince(ctx context.Context,
+	storagenode_paystub_period_greater_or_equal StoragenodePaystub_Period_Field) (
+	rows []*NodeId_SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT storagenode_paystubs.node_id, SUM(storagenode_paystubs.held), SUM(storagenode_paystubs.disposed), SUM(storagenode_paystubs.paid), SUM(storagenode_paystubs.distributed) FROM storagenode_paystubs WHERE storagenode_paystubs.period >= ? GROUP BY storagenode_paystubs.node_id")
+
+	var __values []any
+	__values = append(__values, storagenode_paystub_period_greater_or_equal.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*NodeId_SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				row := &NodeId_SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row{}
+				err = __rows.Scan(&row.NodeId, &row.SUMHeld, &row.SUMDisposed, &row.SUMPaid, &row.SUMDistributed)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
+
+}
+
+func (obj *pgxImpl) All_StoragenodePaystub_NodeId_StoragenodePaystub_Distributed_By_Period(ctx context.Context,
+	storagenode_paystub_period StoragenodePaystub_Period_Field) (
+	rows []*NodeId_Distributed_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT storagenode_paystubs.node_id, storagenode_paystubs.distributed FROM storagenode_paystubs WHERE storagenode_paystubs.period = ?")
+
+	var __values []any
+	__values = append(__values, storagenode_paystub_period.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*NodeId_Distributed_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				row := &NodeId_Distributed_Row{}
+				err = __rows.Scan(&row.NodeId, &row.Distributed)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
+
+}
+
 func (obj *pgxImpl) Limited_StoragenodePayment_By_NodeId_And_Period_OrderBy_Desc_Id(ctx context.Context,
 	storagenode_payment_node_id StoragenodePayment_NodeId_Field,
 	storagenode_payment_period StoragenodePayment_Period_Field,
@@ -20047,6 +20372,51 @@ func (obj *pgxImpl) All_StoragenodePayment_By_NodeId_And_Period(ctx context.Cont
 					return nil, err
 				}
 				rows = append(rows, storagenode_payment)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
+
+}
+
+func (obj *pgxImpl) All_StoragenodePaymentCounts(ctx context.Context,
+	storagenode_payment_period StoragenodePayment_Period_Field) (
+	rows []*NodeId_COUNT_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT storagenode_payments.node_id, COUNT(*) FROM storagenode_payments WHERE storagenode_payments.period = ? GROUP BY storagenode_payments.node_id")
+
+	var __values []any
+	__values = append(__values, storagenode_payment_period.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*NodeId_COUNT_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				row := &NodeId_COUNT_Row{}
+				err = __rows.Scan(&row.NodeId, &row.COUNT)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
 			}
 			return rows, nil
 		}()
@@ -21346,13 +21716,13 @@ func (obj *pgxImpl) All_ApiKeyTail_Tail_By_Tail_In(ctx context.Context,
 		panic("using DB when inside of a transaction")
 	}
 
-	var __in_0 = &__sqlbundle_Hole{}
+	var __in_0 = &__sqlbundle_Hole{SQL: __sqlbundle_Literal("api_key_tails.tail")}
 
 	var __embed_stmt = __sqlbundle_Literals{Join: "", SQLs: []__sqlbundle_SQL{__sqlbundle_Literal("SELECT api_key_tails.tail FROM api_key_tails WHERE "), __in_0}}
 
 	var __values []any
 	{
-		__in_sql, __in_values := obj.InClause("api_key_tails.tail", api_key_tail_tail_in)
+		__in_sql, __in_values := obj.InClause(__in_0.SQL.Render(), api_key_tail_tail_in)
 		__in_0.SQL = __sqlbundle_Literal(__in_sql)
 		__values = append(__values, __in_values...)
 	}
@@ -26358,13 +26728,13 @@ func (obj *pgxImpl) Delete_ApiKey_By_Id_In(ctx context.Context,
 		panic("using DB when inside of a transaction")
 	}
 
-	var __in_0 = &__sqlbundle_Hole{}
+	var __in_0 = &__sqlbundle_Hole{SQL: __sqlbundle_Literal("api_keys.id")}
 
 	var __embed_stmt = __sqlbundle_Literals{Join: "", SQLs: []__sqlbundle_SQL{__sqlbundle_Literal("DELETE FROM api_keys WHERE "), __in_0}}
 
 	var __values []any
 	{
-		__in_sql, __in_values := obj.InClause("api_keys.id", api_key_id_in)
+		__in_sql, __in_values := obj.InClause(__in_0.SQL.Render(), api_key_id_in)
 		__in_0.SQL = __sqlbundle_Literal(__in_sql)
 		__values = append(__values, __in_values...)
 	}
@@ -26736,13 +27106,13 @@ func (obj *pgxImpl) Delete_User_By_Id_In_And_Status_And_CreatedAt_Less(ctx conte
 		panic("using DB when inside of a transaction")
 	}
 
-	var __in_0 = &__sqlbundle_Hole{}
+	var __in_0 = &__sqlbundle_Hole{SQL: __sqlbundle_Literal("users.id")}
 
 	var __embed_stmt = __sqlbundle_Literals{Join: "", SQLs: []__sqlbundle_SQL{__sqlbundle_Literal("DELETE FROM users WHERE "), __in_0, __sqlbundle_Literal(" AND users.status = ? AND users.created_at < ?")}}
 
 	var __values []any
 	{
-		__in_sql, __in_values := obj.InClause("users.id", user_id_in)
+		__in_sql, __in_values := obj.InClause(__in_0.SQL.Render(), user_id_in)
 		__in_0.SQL = __sqlbundle_Literal(__in_sql)
 		__values = append(__values, __in_values...)
 	}
@@ -26804,13 +27174,13 @@ func (obj *pgxImpl) Delete_WebappSession_By_Id_In_And_ExpiresAt_Less(ctx context
 		panic("using DB when inside of a transaction")
 	}
 
-	var __in_0 = &__sqlbundle_Hole{}
+	var __in_0 = &__sqlbundle_Hole{SQL: __sqlbundle_Literal("webapp_sessions.id")}
 
 	var __embed_stmt = __sqlbundle_Literals{Join: "", SQLs: []__sqlbundle_SQL{__sqlbundle_Literal("DELETE FROM webapp_sessions WHERE "), __in_0, __sqlbundle_Literal(" AND webapp_sessions.expires_at < ?")}}
 
 	var __values []any
 	{
-		__in_sql, __in_values := obj.InClause("webapp_sessions.id", webapp_session_id_in)
+		__in_sql, __in_values := obj.InClause(__in_0.SQL.Render(), webapp_session_id_in)
 		__in_0.SQL = __sqlbundle_Literal(__in_sql)
 		__values = append(__values, __in_values...)
 	}
@@ -29960,6 +30330,62 @@ func (obj *pgxcockroachImpl) Paged_StoragenodeBandwidthRollup_By_StoragenodeId_A
 
 }
 
+func (obj *pgxcockroachImpl) Find_StoragenodeSettledBandwidth(ctx context.Context,
+	storagenode_bandwidth_rollup_storagenode_id StoragenodeBandwidthRollup_StoragenodeId_Field,
+	storagenode_bandwidth_rollup_interval_start_greater StoragenodeBandwidthRollup_IntervalStart_Field,
+	storagenode_bandwidth_rollup_interval_start_less_or_equal StoragenodeBandwidthRollup_IntervalStart_Field) (
+	row *SUMSettled_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT SUM(storagenode_bandwidth_rollups.settled) FROM storagenode_bandwidth_rollups WHERE storagenode_bandwidth_rollups.storagenode_id = ? AND storagenode_bandwidth_rollups.interval_start > ? AND storagenode_bandwidth_rollups.interval_start <= ? LIMIT 2")
+
+	var __values []any
+	__values = append(__values, storagenode_bandwidth_rollup_storagenode_id.value(), storagenode_bandwidth_rollup_interval_start_greater.value(), storagenode_bandwidth_rollup_interval_start_less_or_equal.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		row, err = func() (row *SUMSettled_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			if !__rows.Next() {
+				return nil, nil
+			}
+
+			row = &SUMSettled_Row{}
+			err = __rows.Scan(&row.SUMSettled)
+			if err != nil {
+				return nil, err
+			}
+
+			if __rows.Next() {
+				return nil, errTooManyRows
+			}
+
+			return row, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			if errors.Is(err, errTooManyRows) {
+				return nil, tooManyRows("StoragenodeSettledBandwidth")
+			}
+			return nil, obj.makeErr(err)
+		}
+		return row, nil
+	}
+
+}
+
 func (obj *pgxcockroachImpl) Paged_StoragenodeBandwidthRollupArchive_By_IntervalStart_GreaterOrEqual(ctx context.Context,
 	storagenode_bandwidth_rollup_archive_interval_start_greater_or_equal StoragenodeBandwidthRollupArchive_IntervalStart_Field,
 	limit int, start *Paged_StoragenodeBandwidthRollupArchive_By_IntervalStart_GreaterOrEqual_Continuation) (
@@ -31020,13 +31446,13 @@ func (obj *pgxcockroachImpl) All_StripecoinpaymentsInvoiceProjectRecord_By_Proje
 		panic("using DB when inside of a transaction")
 	}
 
-	var __in_0 = &__sqlbundle_Hole{}
+	var __in_0 = &__sqlbundle_Hole{SQL: __sqlbundle_Literal("stripecoinpayments_invoice_project_records.project_id")}
 
 	var __embed_stmt = __sqlbundle_Literals{Join: "", SQLs: []__sqlbundle_SQL{__sqlbundle_Literal("SELECT stripecoinpayments_invoice_project_records.id, stripecoinpayments_invoice_project_records.project_id, stripecoinpayments_invoice_project_records.storage, stripecoinpayments_invoice_project_records.egress, stripecoinpayments_invoice_project_records.objects, stripecoinpayments_invoice_project_records.segments, stripecoinpayments_invoice_project_records.period_start, stripecoinpayments_invoice_project_records.period_end, stripecoinpayments_invoice_project_records.state, stripecoinpayments_invoice_project_records.created_at FROM stripecoinpayments_invoice_project_records WHERE "), __in_0, __sqlbundle_Literal(" AND stripecoinpayments_invoice_project_records.period_start = ? AND stripecoinpayments_invoice_project_records.period_end = ? AND stripecoinpayments_invoice_project_records.state = ?")}}
 
 	var __values []any
 	{
-		__in_sql, __in_values := obj.InClause("stripecoinpayments_invoice_project_records.project_id", stripecoinpayments_invoice_project_record_project_id_in)
+		__in_sql, __in_values := obj.InClause(__in_0.SQL.Render(), stripecoinpayments_invoice_project_record_project_id_in)
 		__in_0.SQL = __sqlbundle_Literal(__in_sql)
 		__values = append(__values, __in_values...)
 	}
@@ -31284,42 +31710,39 @@ func (obj *pgxcockroachImpl) Limited_StorjscanPayment_By_ToAddress_OrderBy_Desc_
 
 }
 
-func (obj *pgxcockroachImpl) First_StorjscanPayment_BlockNumber_By_Status_And_ChainId_OrderBy_Desc_BlockNumber_Desc_LogIndex(ctx context.Context,
-	storjscan_payment_status StorjscanPayment_Status_Field,
-	storjscan_payment_chain_id StorjscanPayment_ChainId_Field) (
-	row *BlockNumber_Row, err error) {
+func (obj *pgxcockroachImpl) All_StorjscanLastBlocks(ctx context.Context,
+	storjscan_payment_status StorjscanPayment_Status_Field) (
+	rows []*ChainId_MAXBlockNumber_Row, err error) {
 	defer mon.Task()(&ctx)(&err)
 	if !obj.txn && txutil.IsInsideTx(ctx) {
 		panic("using DB when inside of a transaction")
 	}
 
-	var __embed_stmt = __sqlbundle_Literal("SELECT storjscan_payments.block_number FROM storjscan_payments WHERE storjscan_payments.status = ? AND storjscan_payments.chain_id = ? ORDER BY storjscan_payments.block_number DESC, storjscan_payments.log_index DESC LIMIT 1 OFFSET 0")
+	var __embed_stmt = __sqlbundle_Literal("SELECT storjscan_payments.chain_id, MAX(storjscan_payments.block_number) FROM storjscan_payments WHERE storjscan_payments.status = ? GROUP BY storjscan_payments.chain_id")
 
 	var __values []any
-	__values = append(__values, storjscan_payment_status.value(), storjscan_payment_chain_id.value())
+	__values = append(__values, storjscan_payment_status.value())
 
 	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
 	obj.logStmt(__stmt, __values...)
 
 	for {
-		row, err = func() (row *BlockNumber_Row, err error) {
+		rows, err = func() (rows []*ChainId_MAXBlockNumber_Row, err error) {
 			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
 			if err != nil {
 				return nil, err
 			}
 			defer closeRows(__rows, &err)
 
-			if !__rows.Next() {
-				return nil, nil
+			for __rows.Next() {
+				row := &ChainId_MAXBlockNumber_Row{}
+				err = __rows.Scan(&row.ChainId, &row.MAXBlockNumber)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
 			}
-
-			row = &BlockNumber_Row{}
-			err = __rows.Scan(&row.BlockNumber)
-			if err != nil {
-				return nil, err
-			}
-
-			return row, nil
+			return rows, nil
 		}()
 		if err != nil {
 			if obj.shouldRetry(err) {
@@ -31327,7 +31750,7 @@ func (obj *pgxcockroachImpl) First_StorjscanPayment_BlockNumber_By_Status_And_Ch
 			}
 			return nil, obj.makeErr(err)
 		}
-		return row, nil
+		return rows, nil
 	}
 
 }
@@ -31731,13 +32154,13 @@ func (obj *pgxcockroachImpl) Count_Revocation_By_Revoked_In(ctx context.Context,
 		panic("using DB when inside of a transaction")
 	}
 
-	var __in_0 = &__sqlbundle_Hole{}
+	var __in_0 = &__sqlbundle_Hole{SQL: __sqlbundle_Literal("revocations.revoked")}
 
 	var __embed_stmt = __sqlbundle_Literals{Join: "", SQLs: []__sqlbundle_SQL{__sqlbundle_Literal("SELECT COUNT(*) FROM revocations WHERE "), __in_0}}
 
 	var __values []any
 	{
-		__in_sql, __in_values := obj.InClause("revocations.revoked", revocation_revoked_in)
+		__in_sql, __in_values := obj.InClause(__in_0.SQL.Render(), revocation_revoked_in)
 		__in_0.SQL = __sqlbundle_Literal(__in_sql)
 		__values = append(__values, __in_values...)
 	}
@@ -31763,13 +32186,13 @@ func (obj *pgxcockroachImpl) All_OnlineNodesForAuditAndRepair(ctx context.Contex
 		panic("using DB when inside of a transaction")
 	}
 
-	var __in_0 = &__sqlbundle_Hole{}
+	var __in_0 = &__sqlbundle_Hole{SQL: __sqlbundle_Literal("nodes.id")}
 
 	var __embed_stmt = __sqlbundle_Literals{Join: "", SQLs: []__sqlbundle_SQL{__sqlbundle_Literal("SELECT nodes.id, nodes.email, nodes.last_ip_port, nodes.address, nodes.vetted_at, nodes.unknown_audit_suspended, nodes.offline_suspended FROM nodes WHERE "), __in_0, __sqlbundle_Literal(" AND nodes.disqualified is NULL AND nodes.exit_finished_at is NULL AND nodes.last_contact_success > ?")}}
 
 	var __values []any
 	{
-		__in_sql, __in_values := obj.InClause("nodes.id", node_id_in)
+		__in_sql, __in_values := obj.InClause(__in_0.SQL.Render(), node_id_in)
 		__in_0.SQL = __sqlbundle_Literal(__in_sql)
 		__values = append(__values, __in_values...)
 	}
@@ -31815,13 +32238,13 @@ func (obj *pgxcockroachImpl) All_NodeAccountingInfo(ctx context.Context,
 		panic("using DB when inside of a transaction")
 	}
 
-	var __in_0 = &__sqlbundle_Hole{}
+	var __in_0 = &__sqlbundle_Hole{SQL: __sqlbundle_Literal("nodes.id")}
 
 	var __embed_stmt = __sqlbundle_Literals{Join: "", SQLs: []__sqlbundle_SQL{__sqlbundle_Literal("SELECT nodes.id, nodes.created_at, nodes.wallet, nodes.disqualified FROM nodes WHERE "), __in_0}}
 
 	var __values []any
 	{
-		__in_sql, __in_values := obj.InClause("nodes.id", node_id_in)
+		__in_sql, __in_values := obj.InClause(__in_0.SQL.Render(), node_id_in)
 		__in_0.SQL = __sqlbundle_Literal(__in_sql)
 		__values = append(__values, __in_values...)
 	}
@@ -32293,19 +32716,19 @@ func (obj *pgxcockroachImpl) All_LastIpPortByNodeTagNames(ctx context.Context,
 		panic("using DB when inside of a transaction")
 	}
 
-	var __in_0 = &__sqlbundle_Hole{}
-	var __in_1 = &__sqlbundle_Hole{}
+	var __in_0 = &__sqlbundle_Hole{SQL: __sqlbundle_Literal("node_tags.node_id")}
+	var __in_1 = &__sqlbundle_Hole{SQL: __sqlbundle_Literal("node_tags.name")}
 
 	var __embed_stmt = __sqlbundle_Literals{Join: "", SQLs: []__sqlbundle_SQL{__sqlbundle_Literal("SELECT nodes.id, nodes.last_ip_port FROM nodes  JOIN node_tags ON nodes.id = node_tags.node_id WHERE "), __in_0, __sqlbundle_Literal(" AND "), __in_1, __sqlbundle_Literal(" AND nodes.last_ip_port != '' AND nodes.last_ip_port is not NULL")}}
 
 	var __values []any
 	{
-		__in_sql, __in_values := obj.InClause("node_tags.node_id", node_tags_node_id_in)
+		__in_sql, __in_values := obj.InClause(__in_0.SQL.Render(), node_tags_node_id_in)
 		__in_0.SQL = __sqlbundle_Literal(__in_sql)
 		__values = append(__values, __in_values...)
 	}
 	{
-		__in_sql, __in_values := obj.InClause("node_tags.name", node_tags_name_in)
+		__in_sql, __in_values := obj.InClause(__in_1.SQL.Render(), node_tags_name_in)
 		__in_1.SQL = __sqlbundle_Literal(__in_sql)
 		__values = append(__values, __in_values...)
 	}
@@ -32501,6 +32924,248 @@ func (obj *pgxcockroachImpl) All_StoragenodePaystub_By_NodeId(ctx context.Contex
 
 }
 
+func (obj *pgxcockroachImpl) Find_StoragenodePaystubTotals(ctx context.Context,
+	storagenode_paystub_node_id StoragenodePaystub_NodeId_Field) (
+	row *SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT SUM(storagenode_paystubs.held), SUM(storagenode_paystubs.disposed), SUM(storagenode_paystubs.paid), SUM(storagenode_paystubs.distributed) FROM storagenode_paystubs WHERE storagenode_paystubs.node_id = ? LIMIT 2")
+
+	var __values []any
+	__values = append(__values, storagenode_paystub_node_id.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		row, err = func() (row *SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			if !__rows.Next() {
+				return nil, nil
+			}
+
+			row = &SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row{}
+			err = __rows.Scan(&row.SUMHeld, &row.SUMDisposed, &row.SUMPaid, &row.SUMDistributed)
+			if err != nil {
+				return nil, err
+			}
+
+			if __rows.Next() {
+				return nil, errTooManyRows
+			}
+
+			return row, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			if errors.Is(err, errTooManyRows) {
+				return nil, tooManyRows("StoragenodePaystubTotals")
+			}
+			return nil, obj.makeErr(err)
+		}
+		return row, nil
+	}
+
+}
+
+func (obj *pgxcockroachImpl) Find_StoragenodePaystubTotalsSince(ctx context.Context,
+	storagenode_paystub_node_id StoragenodePaystub_NodeId_Field,
+	storagenode_paystub_period_greater_or_equal StoragenodePaystub_Period_Field) (
+	row *SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT SUM(storagenode_paystubs.held), SUM(storagenode_paystubs.disposed), SUM(storagenode_paystubs.paid), SUM(storagenode_paystubs.distributed) FROM storagenode_paystubs WHERE storagenode_paystubs.node_id = ? AND storagenode_paystubs.period >= ? LIMIT 2")
+
+	var __values []any
+	__values = append(__values, storagenode_paystub_node_id.value(), storagenode_paystub_period_greater_or_equal.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		row, err = func() (row *SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			if !__rows.Next() {
+				return nil, nil
+			}
+
+			row = &SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row{}
+			err = __rows.Scan(&row.SUMHeld, &row.SUMDisposed, &row.SUMPaid, &row.SUMDistributed)
+			if err != nil {
+				return nil, err
+			}
+
+			if __rows.Next() {
+				return nil, errTooManyRows
+			}
+
+			return row, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			if errors.Is(err, errTooManyRows) {
+				return nil, tooManyRows("StoragenodePaystubTotalsSince")
+			}
+			return nil, obj.makeErr(err)
+		}
+		return row, nil
+	}
+
+}
+
+func (obj *pgxcockroachImpl) All_AllStoragenodePaystubTotals(ctx context.Context) (
+	rows []*NodeId_SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT storagenode_paystubs.node_id, SUM(storagenode_paystubs.held), SUM(storagenode_paystubs.disposed), SUM(storagenode_paystubs.paid), SUM(storagenode_paystubs.distributed) FROM storagenode_paystubs GROUP BY storagenode_paystubs.node_id")
+
+	var __values []any
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*NodeId_SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				row := &NodeId_SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row{}
+				err = __rows.Scan(&row.NodeId, &row.SUMHeld, &row.SUMDisposed, &row.SUMPaid, &row.SUMDistributed)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
+
+}
+
+func (obj *pgxcockroachImpl) All_AllStoragenodePaystubTotalsSince(ctx context.Context,
+	storagenode_paystub_period_greater_or_equal StoragenodePaystub_Period_Field) (
+	rows []*NodeId_SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT storagenode_paystubs.node_id, SUM(storagenode_paystubs.held), SUM(storagenode_paystubs.disposed), SUM(storagenode_paystubs.paid), SUM(storagenode_paystubs.distributed) FROM storagenode_paystubs WHERE storagenode_paystubs.period >= ? GROUP BY storagenode_paystubs.node_id")
+
+	var __values []any
+	__values = append(__values, storagenode_paystub_period_greater_or_equal.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*NodeId_SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				row := &NodeId_SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row{}
+				err = __rows.Scan(&row.NodeId, &row.SUMHeld, &row.SUMDisposed, &row.SUMPaid, &row.SUMDistributed)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
+
+}
+
+func (obj *pgxcockroachImpl) All_StoragenodePaystub_NodeId_StoragenodePaystub_Distributed_By_Period(ctx context.Context,
+	storagenode_paystub_period StoragenodePaystub_Period_Field) (
+	rows []*NodeId_Distributed_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT storagenode_paystubs.node_id, storagenode_paystubs.distributed FROM storagenode_paystubs WHERE storagenode_paystubs.period = ?")
+
+	var __values []any
+	__values = append(__values, storagenode_paystub_period.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*NodeId_Distributed_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				row := &NodeId_Distributed_Row{}
+				err = __rows.Scan(&row.NodeId, &row.Distributed)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
+
+}
+
 func (obj *pgxcockroachImpl) Limited_StoragenodePayment_By_NodeId_And_Period_OrderBy_Desc_Id(ctx context.Context,
 	storagenode_payment_node_id StoragenodePayment_NodeId_Field,
 	storagenode_payment_period StoragenodePayment_Period_Field,
@@ -32627,6 +33292,51 @@ func (obj *pgxcockroachImpl) All_StoragenodePayment_By_NodeId_And_Period(ctx con
 					return nil, err
 				}
 				rows = append(rows, storagenode_payment)
+			}
+			return rows, nil
+		}()
+		if err != nil {
+			if obj.shouldRetry(err) {
+				continue
+			}
+			return nil, obj.makeErr(err)
+		}
+		return rows, nil
+	}
+
+}
+
+func (obj *pgxcockroachImpl) All_StoragenodePaymentCounts(ctx context.Context,
+	storagenode_payment_period StoragenodePayment_Period_Field) (
+	rows []*NodeId_COUNT_Row, err error) {
+	defer mon.Task()(&ctx)(&err)
+	if !obj.txn && txutil.IsInsideTx(ctx) {
+		panic("using DB when inside of a transaction")
+	}
+
+	var __embed_stmt = __sqlbundle_Literal("SELECT storagenode_payments.node_id, COUNT(*) FROM storagenode_payments WHERE storagenode_payments.period = ? GROUP BY storagenode_payments.node_id")
+
+	var __values []any
+	__values = append(__values, storagenode_payment_period.value())
+
+	var __stmt = __sqlbundle_Render(obj.dialect, __embed_stmt)
+	obj.logStmt(__stmt, __values...)
+
+	for {
+		rows, err = func() (rows []*NodeId_COUNT_Row, err error) {
+			__rows, err := obj.driver.QueryContext(ctx, __stmt, __values...)
+			if err != nil {
+				return nil, err
+			}
+			defer closeRows(__rows, &err)
+
+			for __rows.Next() {
+				row := &NodeId_COUNT_Row{}
+				err = __rows.Scan(&row.NodeId, &row.COUNT)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, row)
 			}
 			return rows, nil
 		}()
@@ -33926,13 +34636,13 @@ func (obj *pgxcockroachImpl) All_ApiKeyTail_Tail_By_Tail_In(ctx context.Context,
 		panic("using DB when inside of a transaction")
 	}
 
-	var __in_0 = &__sqlbundle_Hole{}
+	var __in_0 = &__sqlbundle_Hole{SQL: __sqlbundle_Literal("api_key_tails.tail")}
 
 	var __embed_stmt = __sqlbundle_Literals{Join: "", SQLs: []__sqlbundle_SQL{__sqlbundle_Literal("SELECT api_key_tails.tail FROM api_key_tails WHERE "), __in_0}}
 
 	var __values []any
 	{
-		__in_sql, __in_values := obj.InClause("api_key_tails.tail", api_key_tail_tail_in)
+		__in_sql, __in_values := obj.InClause(__in_0.SQL.Render(), api_key_tail_tail_in)
 		__in_0.SQL = __sqlbundle_Literal(__in_sql)
 		__values = append(__values, __in_values...)
 	}
@@ -38938,13 +39648,13 @@ func (obj *pgxcockroachImpl) Delete_ApiKey_By_Id_In(ctx context.Context,
 		panic("using DB when inside of a transaction")
 	}
 
-	var __in_0 = &__sqlbundle_Hole{}
+	var __in_0 = &__sqlbundle_Hole{SQL: __sqlbundle_Literal("api_keys.id")}
 
 	var __embed_stmt = __sqlbundle_Literals{Join: "", SQLs: []__sqlbundle_SQL{__sqlbundle_Literal("DELETE FROM api_keys WHERE "), __in_0}}
 
 	var __values []any
 	{
-		__in_sql, __in_values := obj.InClause("api_keys.id", api_key_id_in)
+		__in_sql, __in_values := obj.InClause(__in_0.SQL.Render(), api_key_id_in)
 		__in_0.SQL = __sqlbundle_Literal(__in_sql)
 		__values = append(__values, __in_values...)
 	}
@@ -39316,13 +40026,13 @@ func (obj *pgxcockroachImpl) Delete_User_By_Id_In_And_Status_And_CreatedAt_Less(
 		panic("using DB when inside of a transaction")
 	}
 
-	var __in_0 = &__sqlbundle_Hole{}
+	var __in_0 = &__sqlbundle_Hole{SQL: __sqlbundle_Literal("users.id")}
 
 	var __embed_stmt = __sqlbundle_Literals{Join: "", SQLs: []__sqlbundle_SQL{__sqlbundle_Literal("DELETE FROM users WHERE "), __in_0, __sqlbundle_Literal(" AND users.status = ? AND users.created_at < ?")}}
 
 	var __values []any
 	{
-		__in_sql, __in_values := obj.InClause("users.id", user_id_in)
+		__in_sql, __in_values := obj.InClause(__in_0.SQL.Render(), user_id_in)
 		__in_0.SQL = __sqlbundle_Literal(__in_sql)
 		__values = append(__values, __in_values...)
 	}
@@ -39384,13 +40094,13 @@ func (obj *pgxcockroachImpl) Delete_WebappSession_By_Id_In_And_ExpiresAt_Less(ct
 		panic("using DB when inside of a transaction")
 	}
 
-	var __in_0 = &__sqlbundle_Hole{}
+	var __in_0 = &__sqlbundle_Hole{SQL: __sqlbundle_Literal("webapp_sessions.id")}
 
 	var __embed_stmt = __sqlbundle_Literals{Join: "", SQLs: []__sqlbundle_SQL{__sqlbundle_Literal("DELETE FROM webapp_sessions WHERE "), __in_0, __sqlbundle_Literal(" AND webapp_sessions.expires_at < ?")}}
 
 	var __values []any
 	{
-		__in_sql, __in_values := obj.InClause("webapp_sessions.id", webapp_session_id_in)
+		__in_sql, __in_values := obj.InClause(__in_0.SQL.Render(), webapp_session_id_in)
 		__in_0.SQL = __sqlbundle_Literal(__in_sql)
 		__values = append(__values, __in_values...)
 	}
@@ -40188,6 +40898,13 @@ type Methods interface {
 		account_freeze_event_user_id AccountFreezeEvent_UserId_Field) (
 		rows []*AccountFreezeEvent, err error)
 
+	All_AllStoragenodePaystubTotals(ctx context.Context) (
+		rows []*NodeId_SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row, err error)
+
+	All_AllStoragenodePaystubTotalsSince(ctx context.Context,
+		storagenode_paystub_period_greater_or_equal StoragenodePaystub_Period_Field) (
+		rows []*NodeId_SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row, err error)
+
 	All_ApiKeyTail_Tail_By_Tail_In(ctx context.Context,
 		api_key_tail_tail_in [][]byte) (
 		rows []*Tail_Row, err error)
@@ -40326,6 +41043,10 @@ type Methods interface {
 		storagenode_bandwidth_rollup_interval_start StoragenodeBandwidthRollup_IntervalStart_Field) (
 		rows []*StoragenodeBandwidthRollup, err error)
 
+	All_StoragenodePaymentCounts(ctx context.Context,
+		storagenode_payment_period StoragenodePayment_Period_Field) (
+		rows []*NodeId_COUNT_Row, err error)
+
 	All_StoragenodePayment_By_NodeId(ctx context.Context,
 		storagenode_payment_node_id StoragenodePayment_NodeId_Field) (
 		rows []*StoragenodePayment, err error)
@@ -40339,12 +41060,20 @@ type Methods interface {
 		storagenode_paystub_node_id StoragenodePaystub_NodeId_Field) (
 		rows []*StoragenodePaystub, err error)
 
+	All_StoragenodePaystub_NodeId_StoragenodePaystub_Distributed_By_Period(ctx context.Context,
+		storagenode_paystub_period StoragenodePaystub_Period_Field) (
+		rows []*NodeId_Distributed_Row, err error)
+
 	All_StoragenodeStorageTally(ctx context.Context) (
 		rows []*StoragenodeStorageTally, err error)
 
 	All_StoragenodeStorageTally_By_IntervalEndTime_GreaterOrEqual(ctx context.Context,
 		storagenode_storage_tally_interval_end_time_greater_or_equal StoragenodeStorageTally_IntervalEndTime_Field) (
 		rows []*StoragenodeStorageTally, err error)
+
+	All_StorjscanLastBlocks(ctx context.Context,
+		storjscan_payment_status StorjscanPayment_Status_Field) (
+		rows []*ChainId_MAXBlockNumber_Row, err error)
 
 	All_StorjscanPayment_OrderBy_Asc_ChainId_Asc_BlockNumber_Asc_LogIndex(ctx context.Context) (
 		rows []*StorjscanPayment, err error)
@@ -40845,6 +41574,21 @@ type Methods interface {
 		accounting_timestamps_name AccountingTimestamps_Name_Field) (
 		row *Value_Row, err error)
 
+	Find_StoragenodePaystubTotals(ctx context.Context,
+		storagenode_paystub_node_id StoragenodePaystub_NodeId_Field) (
+		row *SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row, err error)
+
+	Find_StoragenodePaystubTotalsSince(ctx context.Context,
+		storagenode_paystub_node_id StoragenodePaystub_NodeId_Field,
+		storagenode_paystub_period_greater_or_equal StoragenodePaystub_Period_Field) (
+		row *SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row, err error)
+
+	Find_StoragenodeSettledBandwidth(ctx context.Context,
+		storagenode_bandwidth_rollup_storagenode_id StoragenodeBandwidthRollup_StoragenodeId_Field,
+		storagenode_bandwidth_rollup_interval_start_greater StoragenodeBandwidthRollup_IntervalStart_Field,
+		storagenode_bandwidth_rollup_interval_start_less_or_equal StoragenodeBandwidthRollup_IntervalStart_Field) (
+		row *SUMSettled_Row, err error)
+
 	First_BillingTransaction_By_Source_And_Type_OrderBy_Desc_CreatedAt(ctx context.Context,
 		billing_transaction_source BillingTransaction_Source_Field,
 		billing_transaction_type BillingTransaction_Type_Field) (
@@ -40861,11 +41605,6 @@ type Methods interface {
 
 	First_StoragenodeStorageTally_IntervalEndTime_OrderBy_Asc_IntervalEndTime(ctx context.Context) (
 		row *IntervalEndTime_Row, err error)
-
-	First_StorjscanPayment_BlockNumber_By_Status_And_ChainId_OrderBy_Desc_BlockNumber_Desc_LogIndex(ctx context.Context,
-		storjscan_payment_status StorjscanPayment_Status_Field,
-		storjscan_payment_chain_id StorjscanPayment_ChainId_Field) (
-		row *BlockNumber_Row, err error)
 
 	Get_AccountFreezeEvent_By_UserId_And_Event(ctx context.Context,
 		account_freeze_event_user_id AccountFreezeEvent_UserId_Field,

@@ -386,11 +386,11 @@ read limitoffset (
 	where storjscan_payment.to_address = ?
 	orderby ( desc storjscan_payment.chain_id, desc storjscan_payment.block_number, desc storjscan_payment.log_index )
 )
-read first (
-	select storjscan_payment.block_number
+read all (
+	select storjscan_payment.chain_id max(storjscan_payment.block_number)
 	where storjscan_payment.status = ?
-	where storjscan_payment.chain_id = ?
-	orderby ( desc storjscan_payment.block_number, desc storjscan_payment.log_index )
+	groupby storjscan_payment.chain_id
+	suffix storjscan_last_blocks
 )
 
 delete storjscan_payment (

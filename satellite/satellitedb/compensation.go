@@ -31,34 +31,23 @@ type compensationDB struct {
 func (comp *compensationDB) QueryTotalAmounts(ctx context.Context, nodeID storj.NodeID, genesis *compensation.Period) (_ compensation.TotalAmounts, err error) {
 	defer mon.Task()(&ctx)(&err)
 
-	query := `
-		SELECT
-			coalesce(SUM(held), 0) AS total_held,
-			coalesce(SUM(disposed), 0) AS total_disposed,
-			coalesce(SUM(paid), 0) AS total_paid,
-			coalesce(SUM(distributed), 0) AS total_distributed
-		FROM
-			storagenode_paystubs
-		WHERE
-			node_id = ?
-	`
-	args := []interface{}{nodeID}
+	var row *dbx.SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row
 	if genesis != nil {
-		query += ` AND period >= ?`
-		args = append(args, genesis.String())
+		row, err = comp.db.Find_StoragenodePaystubTotalsSince(ctx,
+			dbx.StoragenodePaystub_NodeId(nodeID.Bytes()),
+			dbx.StoragenodePaystub_Period(genesis.String()))
+	} else {
+		row, err = comp.db.Find_StoragenodePaystubTotals(ctx,
+			dbx.StoragenodePaystub_NodeId(nodeID.Bytes()))
 	}
-
-	var totalHeld, totalDisposed, totalPaid, totalDistributed int64
-	if err := comp.db.DB.QueryRowContext(ctx, comp.db.Rebind(query), args...).Scan(&totalHeld, &totalDisposed, &totalPaid, &totalDistributed); err != nil {
+	if err != nil {
 		return compensation.TotalAmounts{}, Error.Wrap(err)
 	}
+	if row == nil {
+		return compensation.TotalAmounts{}, nil
+	}
 
-	return compensation.TotalAmounts{
-		TotalHeld:        currency.NewMicroUnit(totalHeld),
-		TotalDisposed:    currency.NewMicroUnit(totalDisposed),
-		TotalPaid:        currency.NewMicroUnit(totalPaid),
-		TotalDistributed: currency.NewMicroUnit(totalDistributed),
-	}, nil
+	return totalAmounts(row.SUMHeld, row.SUMDisposed, row.SUMPaid, row.SUMDistributed), nil
 }
 
 // QueryAllTotalAmounts returns withheld data for every node with at least one
@@ -67,44 +56,43 @@ func (comp *compensationDB) QueryTotalAmounts(ctx context.Context, nodeID storj.
 func (comp *compensationDB) QueryAllTotalAmounts(ctx context.Context, genesis *compensation.Period) (_ map[storj.NodeID]compensation.TotalAmounts, err error) {
 	defer mon.Task()(&ctx)(&err)
 
-	query := `
-		SELECT
-			node_id,
-			SUM(held)        AS total_held,
-			SUM(disposed)    AS total_disposed,
-			SUM(paid)        AS total_paid,
-			SUM(distributed) AS total_distributed
-		FROM
-			storagenode_paystubs
-	`
-	var args []interface{}
+	var rows []*dbx.NodeId_SUMHeld_SUMDisposed_SUMPaid_SUMDistributed_Row
 	if genesis != nil {
-		query += ` WHERE period >= ? `
-		args = append(args, genesis.String())
+		rows, err = comp.db.All_AllStoragenodePaystubTotalsSince(ctx,
+			dbx.StoragenodePaystub_Period(genesis.String()))
+	} else {
+		rows, err = comp.db.All_AllStoragenodePaystubTotals(ctx)
 	}
-	query += ` GROUP BY node_id`
-
-	rows, err := comp.db.DB.QueryContext(ctx, comp.db.Rebind(query), args...)
 	if err != nil {
 		return nil, Error.Wrap(err)
 	}
-	defer func() { err = errs.Combine(err, rows.Close()) }()
 
-	result := make(map[storj.NodeID]compensation.TotalAmounts)
-	for rows.Next() {
-		var nodeID storj.NodeID
-		var totalHeld, totalDisposed, totalPaid, totalDistributed int64
-		if err := rows.Scan(&nodeID, &totalHeld, &totalDisposed, &totalPaid, &totalDistributed); err != nil {
+	result := make(map[storj.NodeID]compensation.TotalAmounts, len(rows))
+	for _, row := range rows {
+		nodeID, err := storj.NodeIDFromBytes(row.NodeId)
+		if err != nil {
 			return nil, Error.Wrap(err)
 		}
-		result[nodeID] = compensation.TotalAmounts{
-			TotalHeld:        currency.NewMicroUnit(totalHeld),
-			TotalDisposed:    currency.NewMicroUnit(totalDisposed),
-			TotalPaid:        currency.NewMicroUnit(totalPaid),
-			TotalDistributed: currency.NewMicroUnit(totalDistributed),
-		}
+		result[nodeID] = totalAmounts(row.SUMHeld, row.SUMDisposed, row.SUMPaid, row.SUMDistributed)
 	}
-	return result, Error.Wrap(rows.Err())
+	return result, nil
+}
+
+// totalAmounts converts nullable SUM results to compensation.TotalAmounts.
+// SUM returns NULL when there are no rows to sum, which is the same as zero.
+func totalAmounts(held, disposed, paid, distributed *int64) compensation.TotalAmounts {
+	valueOrZero := func(v *int64) int64 {
+		if v == nil {
+			return 0
+		}
+		return *v
+	}
+	return compensation.TotalAmounts{
+		TotalHeld:        currency.NewMicroUnit(valueOrZero(held)),
+		TotalDisposed:    currency.NewMicroUnit(valueOrZero(disposed)),
+		TotalPaid:        currency.NewMicroUnit(valueOrZero(paid)),
+		TotalDistributed: currency.NewMicroUnit(valueOrZero(distributed)),
+	}
 }
 
 func (comp *compensationDB) RecordPeriod(ctx context.Context, paystubs []compensation.Paystub, payments []compensation.Payment) (err error) {
@@ -207,35 +195,26 @@ func (comp *compensationDB) QueryPaystubConflicts(ctx context.Context, paystubs 
 			return nil, err
 		}
 
-		rows, err := comp.db.DB.QueryContext(ctx, comp.db.Rebind(`
-			SELECT node_id, distributed FROM storagenode_paystubs WHERE period = ?
-		`), period)
+		rows, err := comp.db.All_StoragenodePaystub_NodeId_StoragenodePaystub_Distributed_By_Period(ctx,
+			dbx.StoragenodePaystub_Period(period))
 		if err != nil {
 			return nil, Error.Wrap(err)
 		}
 
-		err = func() (err error) {
-			defer func() { err = errs.Combine(err, rows.Close()) }()
-			for rows.Next() {
-				var nodeID storj.NodeID
-				var distributed int64
-				if err := rows.Scan(&nodeID, &distributed); err != nil {
-					return Error.Wrap(err)
-				}
-				if _, ok := wanted[key{period, nodeID}]; !ok {
-					continue
-				}
-				conflicts = append(conflicts, compensation.PaystubConflict{
-					Period:      parsed,
-					NodeID:      nodeID,
-					Distributed: currency.NewMicroUnit(distributed),
-					Payments:    payments[nodeID],
-				})
+		for _, row := range rows {
+			nodeID, err := storj.NodeIDFromBytes(row.NodeId)
+			if err != nil {
+				return nil, Error.Wrap(err)
 			}
-			return Error.Wrap(rows.Err())
-		}()
-		if err != nil {
-			return nil, err
+			if _, ok := wanted[key{period, nodeID}]; !ok {
+				continue
+			}
+			conflicts = append(conflicts, compensation.PaystubConflict{
+				Period:      parsed,
+				NodeID:      nodeID,
+				Distributed: currency.NewMicroUnit(row.Distributed),
+				Payments:    payments[nodeID],
+			})
 		}
 	}
 
@@ -245,24 +224,20 @@ func (comp *compensationDB) QueryPaystubConflicts(ctx context.Context, paystubs 
 // queryPaymentCounts returns the number of storagenode_payments rows recorded
 // per node for the given period.
 func (comp *compensationDB) queryPaymentCounts(ctx context.Context, period string) (_ map[storj.NodeID]int, err error) {
-	rows, err := comp.db.DB.QueryContext(ctx, comp.db.Rebind(`
-		SELECT node_id, count(*) FROM storagenode_payments WHERE period = ? GROUP BY node_id
-	`), period)
+	rows, err := comp.db.All_StoragenodePaymentCounts(ctx, dbx.StoragenodePayment_Period(period))
 	if err != nil {
 		return nil, Error.Wrap(err)
 	}
-	defer func() { err = errs.Combine(err, rows.Close()) }()
 
-	counts := make(map[storj.NodeID]int)
-	for rows.Next() {
-		var nodeID storj.NodeID
-		var count int64
-		if err := rows.Scan(&nodeID, &count); err != nil {
+	counts := make(map[storj.NodeID]int, len(rows))
+	for _, row := range rows {
+		nodeID, err := storj.NodeIDFromBytes(row.NodeId)
+		if err != nil {
 			return nil, Error.Wrap(err)
 		}
-		counts[nodeID] = int(count)
+		counts[nodeID] = int(row.COUNT)
 	}
-	return counts, Error.Wrap(rows.Err())
+	return counts, nil
 }
 
 // paymentBatchSize is the number of payments sent per statement, for the same
