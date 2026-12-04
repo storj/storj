@@ -119,8 +119,6 @@ func (info *PrecommitInfo) verifyIfMatch(ifMatch IfMatch) error {
 	switch {
 	case ifMatch.IsZero():
 		return nil
-	case info.HighestVisible.IsDeleteMarker():
-		return ErrMethodNotAllowed.New("object's latest version is a delete marker")
 	case !info.HighestVisible.IsCommitted():
 		return ErrObjectNotFound.New("object doesn't exist")
 	case !ifMatch.StreamID.IsZero() && info.HighestVisibleStreamID != ifMatch.StreamID:

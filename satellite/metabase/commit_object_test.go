@@ -3298,8 +3298,8 @@ func TestConditionalWritesIfMatch(t *testing.T) {
 			marker := deleteVersioned(t, object.Location())
 
 			// A delete marker never matches, not even its own stream ID.
-			commit(t, another(object.ObjectStream), true, object.StreamID, &metabase.ErrMethodNotAllowed)
-			commit(t, another(object.ObjectStream), true, marker.StreamID, &metabase.ErrMethodNotAllowed)
+			commit(t, another(object.ObjectStream), true, object.StreamID, &metabase.ErrObjectNotFound)
+			commit(t, another(object.ObjectStream), true, marker.StreamID, &metabase.ErrObjectNotFound)
 			requireMissing(t, object.Location())
 		})
 
@@ -3325,7 +3325,7 @@ func TestConditionalWritesIfMatch(t *testing.T) {
 			requireLatest(t, commitExists(t, another(obj), nil))
 
 			deleteVersioned(t, object.Location())
-			commitExists(t, another(obj), &metabase.ErrMethodNotAllowed)
+			commitExists(t, another(obj), &metabase.ErrObjectNotFound)
 		})
 
 		t.Run("CommitObject expired", func(t *testing.T) {
@@ -3481,7 +3481,7 @@ func TestConditionalRace(t *testing.T) {
 		// failedCondition returns whether err is an operation failing its condition, rather than
 		// failing another way.
 		failedCondition := func(err error) bool {
-			return metabase.ErrFailedPrecondition.Has(err) || metabase.ErrMethodNotAllowed.Has(err) || metabase.ErrObjectNotFound.Has(err)
+			return metabase.ErrFailedPrecondition.Has(err) || metabase.ErrObjectNotFound.Has(err)
 		}
 
 		// succeeded returns how many of errs are nil, and fails the test for errors other than

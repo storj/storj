@@ -846,8 +846,8 @@ func (i IfNoneMatch) All() bool {
 // and set the stream ID of the version they checked, which, unlike its version number, isn't
 // reused when an object is deleted and written again.
 //
-// A failed condition says what was found instead: ErrObjectNotFound if there's no such version,
-// ErrMethodNotAllowed if it's a delete marker, and ErrFailedPrecondition if it's another version.
+// A failed condition says what was found instead: ErrObjectNotFound if there's no such version or
+// it's a delete marker, like S3, and ErrFailedPrecondition if it's another version.
 type IfMatch struct {
 	// Exists accepts any committed version, like If-Match: *.
 	Exists bool
