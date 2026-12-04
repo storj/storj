@@ -162,6 +162,7 @@ export class UpsertProjectInfo {
     createdAt: Time;
     managePassphrase: boolean;
     placement: number;
+    pathEncryption: boolean | null;
 }
 
 export class APIError extends Error {

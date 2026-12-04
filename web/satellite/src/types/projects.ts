@@ -242,6 +242,7 @@ export class ProjectFields {
         public ownerId: string = '',
         public managePassphrase: boolean = false,
         public placement: number = 0,
+        public pathEncryption?: boolean,
     ) {}
 }
 
