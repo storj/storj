@@ -12,4 +12,7 @@ import (
 func Module(ball *mud.Ball) {
 	config.RegisterConfig[Config](ball, "analytics")
 	mud.RegisterInterfaceImplementation[FreezeTracker, *Service](ball)
+	// HubSpot is the default CRM. --components=!analytics.CRM disables it,
+	// --components=analytics.CRM=<impl> replaces it.
+	mud.RegisterInterfaceImplementation[CRM, *HubSpotEvents](ball)
 }

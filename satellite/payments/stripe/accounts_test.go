@@ -43,7 +43,7 @@ func TestSignupCouponCodes(t *testing.T) {
 		db := sat.DB
 		log := zaptest.NewLogger(t)
 
-		analyticsService := analytics.NewService(log, analytics.Config{}, "test-satellite", sat.Config.Console.ExternalAddress)
+		analyticsService := analytics.NewService(log, analytics.Config{}, "test-satellite", sat.Config.Console.ExternalAddress, nil)
 
 		redis, err := testredis.Mini(ctx)
 		require.NoError(t, err)

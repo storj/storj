@@ -116,8 +116,8 @@ func (q *HubSpotEvents) Run(ctx context.Context) error {
 	}
 }
 
-// EnqueueCreateUserMinimal is for creating user in HubSpot using the minimal form.
-func (q *HubSpotEvents) EnqueueCreateUserMinimal(fields TrackCreateUserFields) {
+// CreateUser is for creating user in HubSpot using the minimal form.
+func (q *HubSpotEvents) CreateUser(fields TrackCreateUserFields) {
 	if q.config.SignupFormURL == "" || q.config.SignupEventName == "" {
 		q.log.Warn("hubspot signup form URL or event name is not set")
 		return
@@ -185,8 +185,8 @@ func (q *HubSpotEvents) EnqueueCreateUserMinimal(fields TrackCreateUserFields) {
 	}
 }
 
-// EnqueueJoinPlacementWaitlist is for tracking user joining placement waitlist using hubspot form.
-func (q *HubSpotEvents) EnqueueJoinPlacementWaitlist(fields TrackJoinPlacementWaitlistFields) {
+// JoinPlacementWaitlist is for tracking user joining placement waitlist using hubspot form.
+func (q *HubSpotEvents) JoinPlacementWaitlist(fields TrackJoinPlacementWaitlistFields) {
 	if fields.WaitlistURL == "" {
 		q.log.Warn("hubspot placement waitlist form URL is not set")
 		return
@@ -218,8 +218,8 @@ func (q *HubSpotEvents) EnqueueJoinPlacementWaitlist(fields TrackJoinPlacementWa
 	}
 }
 
-// EnqueueUserOnboardingInfo is for sending post-creation information to Hubspot, that the user enters after login  during onboarding.
-func (q *HubSpotEvents) EnqueueUserOnboardingInfo(fields TrackOnboardingInfoFields) {
+// UpdateOnboardingInfo is for sending post-creation information to Hubspot, that the user enters after login  during onboarding.
+func (q *HubSpotEvents) UpdateOnboardingInfo(fields TrackOnboardingInfoFields) {
 	fullName := fields.FullName
 	names := strings.SplitN(fullName, " ", 2)
 
@@ -270,8 +270,8 @@ func (q *HubSpotEvents) EnqueueUserOnboardingInfo(fields TrackOnboardingInfoFiel
 	}
 }
 
-// EnqueueUserChangeEmail is for sending post-creation information to Hubspot, that the user changed their email.
-func (q *HubSpotEvents) EnqueueUserChangeEmail(oldEmail, newEmail string) {
+// ChangeEmail is for sending post-creation information to Hubspot, that the user changed their email.
+func (q *HubSpotEvents) ChangeEmail(oldEmail, newEmail string) {
 	properties := map[string]interface{}{
 		"email": newEmail,
 	}

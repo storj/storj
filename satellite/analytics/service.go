@@ -200,11 +200,12 @@ type Service struct {
 	sources                  map[string]interface{}
 
 	segment segment.Client
-	hubspot *HubSpotEvents
+	crm     CRM
 }
 
 // NewService creates new service for creating sending analytics.
-func NewService(log *zap.Logger, config Config, satelliteName, satelliteExternalAddress string) *Service {
+// crm is optional: when it's nil, no CRM updates are sent.
+func NewService(log *zap.Logger, config Config, satelliteName, satelliteExternalAddress string, crm CRM) *Service {
 	service := &Service{
 		log:                      log,
 		config:                   config,
@@ -212,7 +213,10 @@ func NewService(log *zap.Logger, config Config, satelliteName, satelliteExternal
 		satelliteExternalAddress: satelliteExternalAddress,
 		clientEvents:             make(map[string]bool),
 		sources:                  make(map[string]interface{}),
-		hubspot:                  NewHubSpotEvents(log.Named("hubspotclient"), config.HubSpot, satelliteName),
+		crm:                      crm,
+	}
+	if crm == nil {
+		service.crm = nopCRM{}
 	}
 	if config.Enabled && config.SegmentWriteKey != "" {
 		service.segment = segment.New(config.SegmentWriteKey)
@@ -239,14 +243,6 @@ func NewService(log *zap.Logger, config Config, satelliteName, satelliteExternal
 	service.sources[SourceTrialExpiringNotice] = struct{}{}
 
 	return service
-}
-
-// Run runs the service and use the context in new requests.
-func (service *Service) Run(ctx context.Context) error {
-	if !service.config.Enabled {
-		return nil
-	}
-	return service.hubspot.Run(ctx)
 }
 
 // Close closes the Segment client.
@@ -396,7 +392,7 @@ func (service *Service) TrackCreateUser(fields TrackCreateUserFields) {
 		Properties:  props,
 	})
 
-	service.hubspot.EnqueueCreateUserMinimal(fields)
+	service.crm.CreateUser(fields)
 }
 
 // TrackDeleteUser sends an "Account Deleted" event to Segment.
@@ -417,12 +413,12 @@ func (service *Service) TrackDeleteUser(userID uuid.UUID, email string, adminIni
 	})
 }
 
-// JoinPlacementWaitlist sends a join placement waitlist form to hubspot.
+// JoinPlacementWaitlist sends a join placement waitlist form to the CRM.
 func (service *Service) JoinPlacementWaitlist(fields TrackJoinPlacementWaitlistFields) {
 	if !service.config.Enabled {
 		return
 	}
-	service.hubspot.EnqueueJoinPlacementWaitlist(fields)
+	service.crm.JoinPlacementWaitlist(fields)
 }
 
 // ChangeContactEmail changes contact's email address.
@@ -439,7 +435,7 @@ func (service *Service) ChangeContactEmail(userID uuid.UUID, oldEmail, newEmail 
 		Traits: traits,
 	})
 
-	service.hubspot.EnqueueUserChangeEmail(oldEmail, newEmail)
+	service.crm.ChangeEmail(oldEmail, newEmail)
 }
 
 // TrackUserOnboardingInfo sends onboarding info to Hubspot.
@@ -496,7 +492,7 @@ func (service *Service) TrackUserOnboardingInfo(fields TrackOnboardingInfoFields
 		Properties: props,
 	})
 
-	service.hubspot.EnqueueUserOnboardingInfo(fields)
+	service.crm.UpdateOnboardingInfo(fields)
 }
 
 // TrackSignedIn sends an "Signed In" event to Segment.
@@ -1152,7 +1148,10 @@ func (service *Service) GetAccessToken(ctx context.Context) (token string, err e
 		return "", Error.New("analytics service is not enabled")
 	}
 
-	return service.hubspot.getAccessToken(ctx)
+	if hubspot, ok := service.crm.(*HubSpotEvents); ok {
+		return hubspot.getAccessToken(ctx)
+	}
+	return "", Error.New("hubspot is not enabled")
 }
 
 // TestSetSatelliteExternalAddress sets the satellite external address for testing purposes.

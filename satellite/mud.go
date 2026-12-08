@@ -254,8 +254,11 @@ func Module(ball *mud.Ball) {
 	mailservice.Module(ball)
 	analytics.Module(ball)
 	// TODO: we must keep it here as it uses consoleweb.Config from analytics package.
-	mud.Provide[*analytics.Service](ball, func(log *zap.Logger, config analytics.Config, consoleConfig consoleweb.Config) *analytics.Service {
-		return analytics.NewService(log, config, consoleConfig.SatelliteName, consoleConfig.ExternalAddress)
+	mud.Provide[*analytics.HubSpotEvents](ball, func(log *zap.Logger, config analytics.Config, consoleConfig consoleweb.Config) *analytics.HubSpotEvents {
+		return analytics.NewHubSpotEvents(log.Named("hubspotclient"), config.HubSpot, consoleConfig.SatelliteName)
+	})
+	mud.Provide[*analytics.Service](ball, func(log *zap.Logger, config analytics.Config, consoleConfig consoleweb.Config, crm analytics.CRM) *analytics.Service {
+		return analytics.NewService(log, config, consoleConfig.SatelliteName, consoleConfig.ExternalAddress, crm)
 	})
 	abtesting.Module(ball)
 	hubspotmails.Module(ball)
