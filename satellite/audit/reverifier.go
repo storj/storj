@@ -240,8 +240,13 @@ func (reverifier *Reverifier) DoReverifyPiece(ctx context.Context, logger *zap.L
 		logger.Info("ReverifyPiece: audit failure; node did not send original order limit as requested")
 		return OutcomeFailure, reputation, nil
 	}
-	// check for the correct size
-	if int64(len(pieceData)) != pieceSize {
+	if err := VerifyPieceBinding(limit.GetLimit(), pieceOriginalLimit, pieceHash); err != nil {
+		logger.Info("ReverifyPiece: audit failure; node sent a different piece", zap.Error(err))
+		outcome = OutcomeFailure
+		// continue to run, so we can check if the piece was legitimately changed
+		// before blaming the node
+	} else if int64(len(pieceData)) != pieceSize {
+		// check for the correct size
 		logger.Info("ReverifyPiece: audit failure; downloaded piece has incorrect size", zap.Int64("expected_size", pieceSize), zap.Int("received_size", len(pieceData)))
 		outcome = OutcomeFailure
 		// continue to run, so we can check if the piece was legitimately changed before
@@ -277,6 +282,22 @@ func (reverifier *Reverifier) DoReverifyPiece(ctx context.Context, logger *zap.L
 	}
 
 	return OutcomeSuccess, reputation, nil
+}
+
+// VerifyPieceBinding checks that the original order limit and the piece hash a
+// storage node sent along with a piece belong to the piece that was requested.
+// Without this check, a node could answer with any other piece of the same size
+// that it holds, since that piece carries its own validly signed limit and hash.
+func VerifyPieceBinding(requested, original *pb.OrderLimit, hash *pb.PieceHash) error {
+	switch {
+	case original.PieceId != requested.PieceId:
+		return Error.New("original order limit is for piece %s, requested %s", original.PieceId, requested.PieceId)
+	case hash.PieceId != requested.PieceId:
+		return Error.New("piece hash is for piece %s, requested %s", hash.PieceId, requested.PieceId)
+	case original.StorageNodeId != requested.StorageNodeId:
+		return Error.New("original order limit is for node %s, requested %s", original.StorageNodeId, requested.StorageNodeId)
+	}
+	return nil
 }
 
 func hashWithAlgo(algo pb.PieceHashAlgorithm, data []byte) []byte {

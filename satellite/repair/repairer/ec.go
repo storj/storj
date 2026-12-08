@@ -568,6 +568,11 @@ func (ec *ECRepairer) downloadAndVerifyPiece(ctx context.Context, limit *pb.Addr
 		return pieceReadCloser, hash, originalLimit, Error.New("original order limit was not sent from storagenode")
 	}
 
+	// verify the storage node sent the piece that was requested
+	if err := audit.VerifyPieceBinding(limit.GetLimit(), originalLimit, hash); err != nil {
+		return pieceReadCloser, hash, originalLimit, ErrPieceHashVerifyFailed.Wrap(err)
+	}
+
 	// verify order limit from storage node is signed by the satellite
 	if err := verifyOrderLimitSignature(ctx, ec.satelliteSignee, originalLimit); err != nil {
 		return pieceReadCloser, hash, originalLimit, err

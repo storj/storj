@@ -4,6 +4,7 @@
 package audit_test
 
 import (
+	"io"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -215,6 +216,70 @@ func TestReverifyPieceWithInvalidOrderLimitSignature(t *testing.T) {
 		// change last byte of signature on order limit signature
 		header.OrderLimit.SatelliteSignature[len(header.OrderLimit.SatelliteSignature)-1]++
 	}, audit.OutcomeFailure)
+}
+
+// TestReverifyPieceSwappedWithAnotherPiece checks that a node cannot pass
+// reverification by answering with a different piece of the same size, which
+// carries its own valid order limit and piece hash.
+func TestReverifyPieceSwappedWithAnotherPiece(t *testing.T) {
+	testplanet.Run(t, testplanet.Config{
+		SatelliteCount:   1,
+		StorageNodeCount: 4,
+		UplinkCount:      1,
+		Reconfigure: testplanet.Reconfigure{
+			Satellite: testplanet.ReconfigureRS(2, 3, 4, 4),
+		},
+	}, func(t *testing.T, ctx *testcontext.Context, planet *testplanet.Planet) {
+		satellite := planet.Satellites[0]
+		satellite.Audit.Worker.Loop.Pause()
+		satellite.RangedLoop.RangedLoop.Service.Loop.Stop()
+
+		// two objects of the same size, so their pieces have the same size
+		for _, path := range []string{"a", "b"} {
+			err := planet.Uplinks[0].Upload(ctx, satellite, "audittest", path, testrand.Bytes(8*memory.KiB))
+			require.NoError(t, err)
+		}
+		segments, err := satellite.Metabase.DB.TestingAllSegments(ctx)
+		require.NoError(t, err)
+		require.Len(t, segments, 2)
+		requested, other := segments[0], segments[1]
+
+		// every node holds a piece of both segments
+		requestedPiece := requested.Pieces[0]
+		var otherPiece metabase.Piece
+		for _, piece := range other.Pieces {
+			if piece.StorageNode == requestedPiece.StorageNode {
+				otherPiece = piece
+			}
+		}
+		require.False(t, otherPiece.StorageNode.IsZero())
+
+		node := planet.FindNode(requestedPiece.StorageNode)
+		requestedPieceID := requested.RootPieceID.Derive(requestedPiece.StorageNode, int32(requestedPiece.Number))
+		otherPieceID := other.RootPieceID.Derive(otherPiece.StorageNode, int32(otherPiece.Number))
+
+		reader, err := node.Storage2.PieceBackend.Reader(ctx, satellite.ID(), otherPieceID)
+		require.NoError(t, err)
+		otherHeader, err := reader.GetPieceHeader()
+		require.NoError(t, err)
+		otherContent, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		require.NoError(t, reader.Close())
+
+		node.Storage2.PieceBackend.TestingMutatePiece(satellite.ID(), requestedPieceID, func(content []byte, header *pb.PieceHeader) {
+			require.Equal(t, len(content), len(otherContent))
+			copy(content, otherContent)
+			*header = *otherHeader
+		})
+
+		outcome, _ := satellite.Audit.Reverifier.ReverifyPiece(ctx, planet.Log().Named("reverifier"), &audit.PieceLocator{
+			StreamID: requested.StreamID,
+			Position: requested.Position,
+			NodeID:   requestedPiece.StorageNode,
+			PieceNum: int(requestedPiece.Number),
+		})
+		require.Equal(t, audit.OutcomeFailure, outcome)
+	})
 }
 
 func uploadSomeData(t *testing.T, ctx *testcontext.Context, planet *testplanet.Planet) metabase.Segment {
