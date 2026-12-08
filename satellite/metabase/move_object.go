@@ -14,6 +14,7 @@ import (
 
 	"storj.io/common/storj"
 	"storj.io/common/uuid"
+	"storj.io/storj/shared/dbutil/dx"
 	"storj.io/storj/shared/dbutil/pgutil"
 	"storj.io/storj/shared/s3event"
 	"storj.io/storj/shared/tagsql"
@@ -298,7 +299,7 @@ func (db *DB) FinishMoveObject(ctx context.Context, opts FinishMoveObject) (err 
 		nextVersion := nextVersion(0, query.HighestVersion, query.TimestampVersion, mainAdapter.Config().TestingTimestampVersioning)
 
 		// TODO(optimize): query the object to be moved as part of PrecommitQuery.
-		// Then simplify the code to construct the new object and use precommitDeleteExactObject together with precommitInsertExactObject.
+		// Then simplify the code to construct the new object and use precommitEnqueueDeleteExactObject together with precommitInsertExactObject.
 		oldStatus, segmentsCount, hasEncryptedUserData, streamID, lockInfo, err := adapter.objectMove(ctx, opts, newStatus, nextVersion)
 		if err != nil {
 			// purposefully not wrapping the error here, so as not to break expected error text in tests
@@ -395,7 +396,8 @@ func (ptx *postgresTransactionAdapter) objectMove(ctx context.Context, opts Fini
 		nextVersion,
 	}
 
-	err = ptx.tx.QueryRowContext(ctx, `
+	err = dx.Do(ctx, ptx.tx, dx.Query{
+		Statement: `
 			WITH
 			new AS (
 				UPDATE objects SET
@@ -451,16 +453,17 @@ func (ptx *postgresTransactionAdapter) objectMove(ctx context.Context, opts Fini
 					old.retain_until
 				FROM old, new;
 		`,
-		args...,
-	).Scan(
-		&oldStatus,
-		&segmentsCount,
-		&hasEncryptedUserData,
-		&streamID,
-		&info.objectExpiresAt,
-		lockModeWrapper{retentionMode: &info.retention.Mode, legalHold: &info.legalHold},
-		timeWrapper{&info.retention.RetainUntil},
-	)
+		Args: args,
+		Do: dx.ScanRow(
+			&oldStatus,
+			&segmentsCount,
+			&hasEncryptedUserData,
+			&streamID,
+			&info.objectExpiresAt,
+			lockModeWrapper{retentionMode: &info.retention.Mode, legalHold: &info.legalHold},
+			timeWrapper{&info.retention.RetainUntil},
+		),
+	})
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, 0, false, uuid.UUID{}, lockInfo{}, ErrObjectNotFound.New("object not found")
@@ -489,7 +492,8 @@ func (tx *tidbTransactionAdapter) objectMove(ctx context.Context, opts FinishMov
 		zombieDeletionDeadline        *time.Time
 	)
 
-	err = tx.tx.QueryRowContext(ctx, `
+	err = dx.Do(ctx, tx.tx, dx.Query{
+		Statement: `
 		SELECT
 			stream_id, created_at, expires_at, status, segment_count,
 			encrypted_metadata_nonce, encrypted_metadata, encrypted_metadata_encrypted_key, encrypted_etag,
@@ -501,16 +505,19 @@ func (tx *tidbTransactionAdapter) objectMove(ctx context.Context, opts FinishMov
 		FROM objects
 		WHERE (project_id, bucket_name, object_key, version) = (?, ?, ?, ?)
 		FOR UPDATE
-	`, opts.ProjectID, opts.BucketName, opts.ObjectKey, opts.Version).Scan(
-		&streamID, &createdAt, &expiresAt, &oldStatus, &segmentCount,
-		&encryptedMetadataNonce, &encryptedMetadata, &encryptedMetadataEncryptedKey, &encryptedETag,
-		&checksum,
-		&totalPlainSize, &totalEncryptedSize, &fixedSegmentSize,
-		&encryption,
-		&zombieDeletionDeadline,
-		lockModeWrapper{retentionMode: &info.retention.Mode, legalHold: &info.legalHold},
-		timeWrapper{&info.retention.RetainUntil},
-	)
+	`,
+		Args: []any{opts.ProjectID, opts.BucketName, opts.ObjectKey, opts.Version},
+		Do: dx.ScanRow(
+			&streamID, &createdAt, &expiresAt, &oldStatus, &segmentCount,
+			&encryptedMetadataNonce, &encryptedMetadata, &encryptedMetadataEncryptedKey, &encryptedETag,
+			&checksum,
+			&totalPlainSize, &totalEncryptedSize, &fixedSegmentSize,
+			&encryption,
+			&zombieDeletionDeadline,
+			lockModeWrapper{retentionMode: &info.retention.Mode, legalHold: &info.legalHold},
+			timeWrapper{&info.retention.RetainUntil},
+		),
+	})
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, 0, false, uuid.UUID{}, lockInfo{}, ErrObjectNotFound.New("object not found")

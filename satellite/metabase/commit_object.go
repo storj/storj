@@ -51,17 +51,12 @@ type commitObjectTransactionAdapter interface {
 
 	precommitInsertOrUpdateObject(ctx context.Context, object *Object, segments []*Segment) (err error)
 
-	// precommitDeleteExactObject deletes the exact object and segments.
-	// It does not check object lock constraints.
-	precommitDeleteExactObject(ctx context.Context, stream ObjectStream) (err error)
-	// precommitDeleteExactObjectAtCommit deletes the exact object and segments like
-	// precommitDeleteExactObject, for an operation that writes nothing after the deletion. On
-	// databases that queue writes, the deletion is sent with the transaction's COMMIT, which
-	// saves a round trip.
-	precommitDeleteExactObjectAtCommit(ctx context.Context, stream ObjectStream) (err error)
-	// precommitDeleteExactSegments deletes the segments under specific stream id.
-	// It does not check object lock constraints.
-	precommitDeleteExactSegments(ctx context.Context, streamID uuid.UUID) (err error)
+	// precommitEnqueueDeleteExactObject queues a delete of the exact object and its segments,
+	// which is sent with the transaction's next statement or COMMIT. It doesn't check object lock.
+	precommitEnqueueDeleteExactObject(stream ObjectStream)
+	// precommitEnqueueDeleteExactSegments queues a delete of the stream's segments, like
+	// precommitEnqueueDeleteExactObject.
+	precommitEnqueueDeleteExactSegments(streamID uuid.UUID)
 
 	precommitTransactionAdapter
 }
@@ -575,18 +570,11 @@ func (tx *tidbTransactionAdapter) finalizeObjectCommit(ctx context.Context, opts
 	return nil
 }
 
-func (ptx *postgresTransactionAdapter) precommitDeleteExactSegments(ctx context.Context, streamID uuid.UUID) (err error) {
-	defer mon.Task()(&ctx)(&err)
-
-	_, err = ptx.tx.ExecContext(ctx, `
+func (ptx *postgresTransactionAdapter) precommitEnqueueDeleteExactSegments(streamID uuid.UUID) {
+	ptx.tx.EnqueueExec(`
 		DELETE FROM segments
 		WHERE stream_id = $1
 	`, streamID)
-	if err != nil {
-		return Error.Wrap(err)
-	}
-
-	return nil
 }
 
 // postgresDeleteExactObjectQuery deletes an exact version of an object and its segments in one
@@ -601,76 +589,23 @@ const postgresDeleteExactObjectQuery = `
 	WHERE stream_id IN (SELECT stream_id FROM deleted_objects)
 `
 
-func (ptx *postgresTransactionAdapter) precommitDeleteExactObject(ctx context.Context, opts ObjectStream) (err error) {
-	defer mon.Task()(&ctx)(&err)
-
-	_, err = ptx.tx.ExecContext(ctx, postgresDeleteExactObjectQuery, opts.ProjectID, opts.BucketName, opts.ObjectKey, opts.Version)
-	if err != nil {
-		return Error.Wrap(err)
-	}
-
-	return nil
+func (ptx *postgresTransactionAdapter) precommitEnqueueDeleteExactObject(stream ObjectStream) {
+	ptx.tx.EnqueueExec(postgresDeleteExactObjectQuery, stream.ProjectID, stream.BucketName, stream.ObjectKey, stream.Version)
 }
 
-// precommitDeleteExactObjectAtCommit queues the delete, which is sent with the transaction's
-// COMMIT.
-func (ptx *postgresTransactionAdapter) precommitDeleteExactObjectAtCommit(ctx context.Context, opts ObjectStream) (err error) {
-	ptx.tx.EnqueueExec(postgresDeleteExactObjectQuery, opts.ProjectID, opts.BucketName, opts.ObjectKey, opts.Version)
-	return nil
-}
-
-func (tx *tidbTransactionAdapter) precommitDeleteExactSegments(ctx context.Context, streamID uuid.UUID) (err error) {
-	defer mon.Task()(&ctx)(&err)
-
-	_, err = tx.tx.ExecContext(ctx, `
+func (tx *tidbTransactionAdapter) precommitEnqueueDeleteExactSegments(streamID uuid.UUID) {
+	tx.tx.EnqueueExec(`
 		DELETE FROM segments
 		WHERE stream_id = ?
 	`, streamID)
-	if err != nil {
-		return Error.Wrap(err)
-	}
-
-	return nil
 }
 
-func (tx *tidbTransactionAdapter) precommitDeleteExactObject(ctx context.Context, opts ObjectStream) (err error) {
-	defer mon.Task()(&ctx)(&err)
-
-	// TODO(tidb): see whether we can enqueue this based on the exact operation,
-	// or somehow reorder the other operations to not cause problems.
-
-	// Both deletes are dispatched as one multi-statement query (one round trip).
-	// This runs eagerly rather than via tx.EnqueueExec because precommit deletes
-	// are also used by copy/move/delete flows that issue immediate writes
-	// afterward, and the delete must land before any such write.
-	_, err = tx.tx.ExecContext(ctx, `
-		DELETE FROM objects
-		WHERE (project_id, bucket_name, object_key, version) = (?, ?, ?, ?);
-		DELETE FROM segments
-		WHERE stream_id = ?
-	`, opts.ProjectID, opts.BucketName, opts.ObjectKey, opts.Version, opts.StreamID)
-	if err != nil {
-		return Error.Wrap(err)
-	}
-
-	return nil
-}
-
-// precommitDeleteExactObjectAtCommit queues the deletes, which are sent with the transaction's
-// COMMIT, like the deletes of DeleteObjectLastCommitted's unconditional paths.
-func (tx *tidbTransactionAdapter) precommitDeleteExactObjectAtCommit(ctx context.Context, opts ObjectStream) (err error) {
-	defer mon.Task()(&ctx)(&err)
-
+func (tx *tidbTransactionAdapter) precommitEnqueueDeleteExactObject(stream ObjectStream) {
 	tx.tx.EnqueueExec(`
 		DELETE FROM objects
 		WHERE (project_id, bucket_name, object_key, version) = (?, ?, ?, ?)
-	`, opts.ProjectID, opts.BucketName, opts.ObjectKey, opts.Version)
-	tx.tx.EnqueueExec(`
-		DELETE FROM segments
-		WHERE stream_id = ?
-	`, opts.StreamID)
-
-	return nil
+	`, stream.ProjectID, stream.BucketName, stream.ObjectKey, stream.Version)
+	tx.precommitEnqueueDeleteExactSegments(stream.StreamID)
 }
 
 func validateParts(segments []PrecommitSegment, cfg *Config) error {
@@ -930,9 +865,6 @@ type precommitDeleteUnversioned struct {
 	DisallowDelete     bool
 	BypassGovernance   bool
 	DeleteOnlySegments bool
-	// AtCommit says that the operation writes nothing after the deletion (see
-	// precommitDeleteExactObjectAtCommit).
-	AtCommit bool
 }
 
 func commonPrecommitDeleteUnversioned(ctx context.Context, adapter TransactionAdapter, query *PrecommitInfo, metrics *commitMetrics, opts precommitDeleteUnversioned) (err error) {
@@ -964,25 +896,15 @@ func commonPrecommitDeleteUnversioned(ctx context.Context, adapter TransactionAd
 	}
 
 	if opts.DeleteOnlySegments {
-		if err = adapter.precommitDeleteExactSegments(ctx, query.Unversioned.StreamID); err != nil {
-			return Error.Wrap(err)
-		}
+		adapter.precommitEnqueueDeleteExactSegments(query.Unversioned.StreamID)
 	} else {
-		// delete the previous unversioned object
-		deleteExactObject := adapter.precommitDeleteExactObject
-		if opts.AtCommit {
-			deleteExactObject = adapter.precommitDeleteExactObjectAtCommit
-		}
-		if err := deleteExactObject(ctx, ObjectStream{
+		adapter.precommitEnqueueDeleteExactObject(ObjectStream{
 			ProjectID:  query.ProjectID,
 			BucketName: query.BucketName,
 			ObjectKey:  query.ObjectKey,
 			Version:    query.Unversioned.Version,
 			StreamID:   query.Unversioned.StreamID,
-		}); err != nil {
-			return Error.Wrap(err)
-		}
-		// update the metrics
+		})
 		metrics.DeletedObjectCount = 1
 	}
 

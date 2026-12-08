@@ -1105,8 +1105,6 @@ func (db *DB) deleteObjectLastCommittedInTx(ctx context.Context, opts DeleteObje
 				DisallowDelete:     false,
 				BypassGovernance:   opts.ObjectLock.BypassGovernance,
 				DeleteOnlySegments: false,
-				// A delete marker is inserted after the deletion, which must come first.
-				AtCommit: !insertMarker,
 			}); err != nil {
 				return err
 			}
