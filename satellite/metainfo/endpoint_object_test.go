@@ -8910,6 +8910,17 @@ func TestConditionalWritesIfMatchStreamID(t *testing.T) {
 				},
 			})
 			rpctest.RequireCode(t, err, rpcstatus.Unimplemented)
+
+			// Conditions aren't checked before the request is authenticated.
+			unknown, err := macaroon.NewAPIKey(testrand.Bytes(32))
+			require.NoError(t, err)
+			invalid := storj.StreamID("invalid")
+			_, err = endpoint.DeleteObjects(ctx, &pb.DeleteObjectsRequest{
+				Header: header(unknown),
+				Bucket: []byte(bucket),
+				Items:  []*pb.DeleteObjectsRequestItem{{EncryptedObjectKey: []byte(matchingKey), IfMatchStreamId: &invalid}},
+			})
+			rpctest.RequireCode(t, err, rpcstatus.PermissionDenied)
 		})
 	})
 }

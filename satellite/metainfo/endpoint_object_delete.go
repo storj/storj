@@ -378,8 +378,18 @@ func (endpoint *Endpoint) DeleteObjects(ctx context.Context, req *pb.DeleteObjec
 		return nil, err
 	}
 
-	// Like the request's other fields, the conditions are checked before any database or macaroon
-	// work.
+	key, keyInfo, err := endpoint.validateBasic(ctx, req.Header, console.RateLimitDelete)
+	if err != nil {
+		return nil, err
+	}
+
+	if endpoint.migrationModeFlag.Enabled() {
+		if _, found := endpoint.config.TestingMigratedProjects[keyInfo.ProjectID]; !found {
+			return nil, rpcstatus.Error(rpcstatus.ResourceExhausted, "try again later")
+		}
+	}
+
+	// Check the conditions after authentication, since each stream ID costs a signature check.
 	conditions := make(map[*pb.DeleteObjectsRequestItem]metabase.IfMatch)
 	for _, item := range req.Items {
 		ifMatch, err := endpoint.ifMatchFromProto(ctx, item.IfMatch, item.IfMatchStreamId)
@@ -393,17 +403,6 @@ func (endpoint *Endpoint) DeleteObjects(ctx context.Context, req *pb.DeleteObjec
 			return nil, rpcstatus.Error(rpcstatus.InvalidArgument, "A deletion can't be conditional when it names an object version")
 		}
 		conditions[item] = ifMatch
-	}
-
-	key, keyInfo, err := endpoint.validateBasic(ctx, req.Header, console.RateLimitDelete)
-	if err != nil {
-		return nil, err
-	}
-
-	if endpoint.migrationModeFlag.Enabled() {
-		if _, found := endpoint.config.TestingMigratedProjects[keyInfo.ProjectID]; !found {
-			return nil, rpcstatus.Error(rpcstatus.ResourceExhausted, "try again later")
-		}
 	}
 
 	endpoint.usageTracking(keyInfo, req.Header, fmt.Sprintf("%T", req), req.Bucket)
