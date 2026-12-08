@@ -30,28 +30,29 @@ func WithTx(ctx context.Context, db tagsql.DB, txOpts *sql.TxOptions, fn func(co
 	defer mon.Task()(&ctx)(&err)
 	ctx = WithInsideTx(ctx)
 
-	start := time.Now()
+	// Only the error of the transaction decides a retry, not the error of its rollback.
+	var rollbackErr error
+	retries, err := Retry(retrydb.ShouldRetry, func() (err error) {
+		err, rollbackErr = withTxOnce(ctx, db, txOpts, fn)
+		return err
+	})
+	mon.IntVal("transaction_retries").Observe(int64(retries))
+	return errs.Wrap(errs.Combine(err, rollbackErr))
+}
 
-	for i := 0; ; i++ {
-		var retryErr error
-		err, rollbackErr := withTxOnce(ctx, db, txOpts, fn)
-		// if we had any error, check to see if we should retry.
-		if err != nil || rollbackErr != nil {
-			// we will only retry if we have enough resources (duration and count).
-			if dur := time.Since(start); dur < 5*time.Minute && i < 10 {
-				// even though the resources (duration and count) allow us to issue a retry,
-				// we only should if the error claims we should.
-				if retrydb.ShouldRetry(err) {
-					continue
-				}
-			} else {
-				// we aren't issuing a retry due to resources (duration and count), so
-				// include a retry error in the output so that we know something is wrong.
-				retryErr = errs.New("unable to retry: duration:%v attempts:%d", dur, i)
-			}
+// Retry runs attempt until it succeeds or fails with an error that shouldRetry doesn't retry, up
+// to 10 retries within 5 minutes, and returns the number of retries and the last error. When the
+// limits stop a retry, the error says so.
+func Retry(shouldRetry func(error) bool, attempt func() error) (retries int, err error) {
+	start := time.Now()
+	for retries = 0; ; retries++ {
+		err = attempt()
+		if err == nil || !shouldRetry(err) {
+			return retries, err
 		}
-		mon.IntVal("transaction_retries").Observe(int64(i))
-		return errs.Wrap(errs.Combine(err, rollbackErr, retryErr))
+		if dur := time.Since(start); dur >= 5*time.Minute || retries >= 10 {
+			return retries, errs.Combine(err, errs.New("unable to retry: duration:%v attempts:%d", dur, retries+1))
+		}
 	}
 }
 

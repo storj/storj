@@ -8,7 +8,6 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -177,18 +176,11 @@ func WithTx(ctx context.Context, db tagsql.DB, fn func(ctx context.Context, tx *
 
 	ctx = txutil.WithInsideTx(ctx)
 
-	start := time.Now()
-	for attempt := 0; ; attempt++ {
-		err := runTxOnce(ctx, db, fn)
-		if err == nil || !retrydb.ShouldRetry(err) {
-			mon.IntVal("transaction_retries").Observe(int64(attempt))
-			return err
-		}
-		if dur := time.Since(start); dur >= 5*time.Minute || attempt >= 10 {
-			mon.IntVal("transaction_retries").Observe(int64(attempt))
-			return errs.Combine(err, Error.New("unable to retry: duration:%v attempts:%d", dur, attempt+1))
-		}
-	}
+	retries, err := txutil.Retry(retrydb.ShouldRetry, func() error {
+		return runTxOnce(ctx, db, fn)
+	})
+	mon.IntVal("transaction_retries").Observe(int64(retries))
+	return err
 }
 
 // runTxOnce runs fn inside a Tx on a pinned connection, and commits or rolls it back.

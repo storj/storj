@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/zeebo/errs"
 
@@ -566,24 +565,14 @@ func WithTxOptions(ctx context.Context, db tagsql.DB, opts TxOptions, fn func(ct
 
 	ctx = txutil.WithInsideTx(ctx)
 
-	start := time.Now()
-	for attempt := 0; ; attempt++ {
-		txErr := runTxOnce(ctx, db, prelude, fn)
-		if txErr == nil {
-			mon.IntVal("batch_tx_retries").Observe(int64(attempt))
-			return nil
-		}
-		// An error tagged errAfterCommit must not retry even if it looks retryable:
-		// COMMIT has already been dispatched (see errAfterCommit for why).
-		if errAfterCommit.Has(txErr) || !retrydb.ShouldRetry(txErr) {
-			mon.IntVal("batch_tx_retries").Observe(int64(attempt))
-			return txErr
-		}
-		if dur := time.Since(start); dur >= 5*time.Minute || attempt >= 10 {
-			mon.IntVal("batch_tx_retries").Observe(int64(attempt))
-			return errs.Combine(txErr, errs.New("unable to retry: duration:%v attempts:%d", dur, attempt+1))
-		}
-	}
+	// An error tagged errAfterCommit must not retry even if it looks retryable:
+	// COMMIT has already been dispatched (see errAfterCommit for why).
+	shouldRetry := func(err error) bool { return !errAfterCommit.Has(err) && retrydb.ShouldRetry(err) }
+	retries, err := txutil.Retry(shouldRetry, func() error {
+		return runTxOnce(ctx, db, prelude, fn)
+	})
+	mon.IntVal("batch_tx_retries").Observe(int64(retries))
+	return err
 }
 
 // txPrelude builds the statement folded in front of the first query a
