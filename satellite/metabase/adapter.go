@@ -12,6 +12,7 @@ import (
 	"storj.io/common/storj"
 	"storj.io/common/uuid"
 	"storj.io/storj/shared/dbutil"
+	"storj.io/storj/shared/dbutil/pgxutil"
 	"storj.io/storj/shared/tagsql"
 )
 
@@ -192,7 +193,7 @@ type TransactionAdapter interface {
 
 type postgresTransactionAdapter struct {
 	postgresAdapter *PostgresAdapter
-	tx              tagsql.Tx
+	tx              *pgxutil.Tx
 }
 
 var _ TransactionAdapter = &postgresTransactionAdapter{}

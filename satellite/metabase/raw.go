@@ -948,15 +948,7 @@ var postgresObjectInsertOrUpdateQuery = sync.OnceValue(func() string {
 		` ON CONFLICT (project_id, bucket_name, object_key, version) DO UPDATE SET ` + updates.String()
 })
 
-func postgresInsertObject(ctx context.Context, tx tagsql.Tx, object *RawObject) error {
-	_, err := tx.ExecContext(ctx, postgresObjectInsertQuery(), postgresObjectArguments(object)...)
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func postgresInsertOrUpdateObject(ctx context.Context, tx tagsql.Tx, object *RawObject) error {
+func postgresInsertOrUpdateObject(ctx context.Context, tx tagsql.ExecQueryer, object *RawObject) error {
 	_, err := tx.ExecContext(ctx, postgresObjectInsertOrUpdateQuery(), postgresObjectArguments(object)...)
 	if err != nil {
 		return err

@@ -15,11 +15,11 @@ import (
 	"storj.io/common/memory"
 	"storj.io/common/storj"
 	"storj.io/common/uuid"
+	"storj.io/storj/shared/dbutil/dx"
 	"storj.io/storj/shared/dbutil/pgutil"
+	"storj.io/storj/shared/dbutil/pgxutil"
 	"storj.io/storj/shared/dbutil/tidbutil"
-	"storj.io/storj/shared/dbutil/txutil"
 	"storj.io/storj/shared/s3event"
-	"storj.io/storj/shared/tagsql"
 )
 
 // ValidatePlainSize determines whether we disable PlainSize validation for old uplinks.
@@ -146,9 +146,8 @@ func (c *CommitObject) Verify() error {
 
 // WithTx provides a TransactionAdapter for the context of a database transaction.
 func (p *PostgresAdapter) WithTx(ctx context.Context, opts TransactionOptions, f func(context.Context, TransactionAdapter) error) error {
-	return txutil.WithTx(ctx, p.db, nil, func(ctx context.Context, tx tagsql.Tx) error {
-		txAdapter := &postgresTransactionAdapter{postgresAdapter: p, tx: tx}
-		return f(ctx, txAdapter)
+	return pgxutil.WithTx(ctx, p.db, func(ctx context.Context, tx *pgxutil.Tx) error {
+		return f(ctx, &postgresTransactionAdapter{postgresAdapter: p, tx: tx})
 	})
 }
 
@@ -590,19 +589,22 @@ func (ptx *postgresTransactionAdapter) precommitDeleteExactSegments(ctx context.
 	return nil
 }
 
+// postgresDeleteExactObjectQuery deletes an exact version of an object and its segments in one
+// statement, which costs one round trip rather than two.
+const postgresDeleteExactObjectQuery = `
+	WITH deleted_objects AS (
+		DELETE FROM objects
+		WHERE (project_id, bucket_name, object_key, version) = ($1, $2, $3, $4)
+		RETURNING stream_id
+	)
+	DELETE FROM segments
+	WHERE stream_id IN (SELECT stream_id FROM deleted_objects)
+`
+
 func (ptx *postgresTransactionAdapter) precommitDeleteExactObject(ctx context.Context, opts ObjectStream) (err error) {
 	defer mon.Task()(&ctx)(&err)
 
-	// One statement, which costs one round trip rather than two.
-	_, err = ptx.tx.ExecContext(ctx, `
-		WITH deleted_objects AS (
-			DELETE FROM objects
-			WHERE (project_id, bucket_name, object_key, version) = ($1, $2, $3, $4)
-			RETURNING stream_id
-		)
-		DELETE FROM segments
-		WHERE stream_id IN (SELECT stream_id FROM deleted_objects)
-	`, opts.ProjectID, opts.BucketName, opts.ObjectKey, opts.Version)
+	_, err = ptx.tx.ExecContext(ctx, postgresDeleteExactObjectQuery, opts.ProjectID, opts.BucketName, opts.ObjectKey, opts.Version)
 	if err != nil {
 		return Error.Wrap(err)
 	}
@@ -610,10 +612,11 @@ func (ptx *postgresTransactionAdapter) precommitDeleteExactObject(ctx context.Co
 	return nil
 }
 
-// precommitDeleteExactObjectAtCommit is precommitDeleteExactObject on Postgres, which doesn't
-// queue writes.
+// precommitDeleteExactObjectAtCommit queues the delete, which is sent with the transaction's
+// COMMIT.
 func (ptx *postgresTransactionAdapter) precommitDeleteExactObjectAtCommit(ctx context.Context, opts ObjectStream) (err error) {
-	return ptx.precommitDeleteExactObject(ctx, opts)
+	ptx.tx.EnqueueExec(postgresDeleteExactObjectQuery, opts.ProjectID, opts.BucketName, opts.ObjectKey, opts.Version)
+	return nil
 }
 
 func (tx *tidbTransactionAdapter) precommitDeleteExactSegments(ctx context.Context, streamID uuid.UUID) (err error) {
@@ -986,7 +989,13 @@ func commonPrecommitDeleteUnversioned(ctx context.Context, adapter TransactionAd
 	return nil
 }
 
-func (ptx *postgresTransactionAdapter) precommitInsertSegments(ctx context.Context, segments []*Segment) (err error) {
+// postgresInsertSegmentsQuery returns the insert of inline segments, or an empty query, which
+// dx.Do skips, if there are none.
+func postgresInsertSegmentsQuery(segments []*Segment) (dx.Query, error) {
+	if len(segments) == 0 {
+		return dx.Query{}, nil
+	}
+
 	t, err := transposeSegments(segments, func(p Pieces) ([]byte, error) {
 		if len(p) != 0 {
 			return nil, Error.New("expected only inline segments")
@@ -994,10 +1003,11 @@ func (ptx *postgresTransactionAdapter) precommitInsertSegments(ctx context.Conte
 		return nil, nil
 	})
 	if err != nil {
-		return Error.Wrap(err)
+		return dx.Query{}, Error.Wrap(err)
 	}
 
-	_, err = ptx.tx.ExecContext(ctx, `
+	return dx.Query{
+		Statement: `
 			INSERT INTO segments (
 				stream_id, position, expires_at,
 				encrypted_key_nonce, encrypted_key,
@@ -1014,29 +1024,31 @@ func (ptx *postgresTransactionAdapter) precommitInsertSegments(ctx context.Conte
 				UNNEST($8::INT4[]), UNNEST($9::INT8[]),	UNNEST($10::INT4[]),
 				UNNEST($11::BYTEA[]), UNNEST($12::INT2[]),
 				UNNEST($13::BYTEA[])
-		`, t.StreamID, pgutil.Int8Array(t.Positions), pgutil.NullTimestampTZArray(t.ExpiresAts),
-		pgutil.ByteaArray(t.EncryptedKeyNonces), pgutil.ByteaArray(t.EncryptedKeys),
-		pgutil.ByteaArray(t.RootPieceIDs),
-		pgutil.Int8Array(t.RedundancySchemes),
-		pgutil.Int4Array(t.EncryptedSizes), pgutil.Int8Array(t.PlainOffsets), pgutil.Int4Array(t.PlainSizes),
-		pgutil.ByteaArray(t.PiecesLists), pgutil.PlacementConstraintArray(t.Placements),
-		pgutil.ByteaArray(t.InlineDatas),
-	)
-	if err != nil {
-		return Error.New("unable to insert segments: %w", err)
-	}
-
-	return nil
+		`,
+		Args: []any{
+			t.StreamID, pgutil.Int8Array(t.Positions), pgutil.NullTimestampTZArray(t.ExpiresAts),
+			pgutil.ByteaArray(t.EncryptedKeyNonces), pgutil.ByteaArray(t.EncryptedKeys),
+			pgutil.ByteaArray(t.RootPieceIDs),
+			pgutil.Int8Array(t.RedundancySchemes),
+			pgutil.Int4Array(t.EncryptedSizes), pgutil.Int8Array(t.PlainOffsets), pgutil.Int4Array(t.PlainSizes),
+			pgutil.ByteaArray(t.PiecesLists), pgutil.PlacementConstraintArray(t.Placements),
+			pgutil.ByteaArray(t.InlineDatas),
+		},
+	}, nil
 }
 
 func (ptx *postgresTransactionAdapter) precommitInsertObject(ctx context.Context, object *Object, segments []*Segment) (err error) {
 	defer mon.Task()(&ctx)(&err)
 
-	if err := ptx.precommitInsertSegments(ctx, segments); err != nil {
+	insertSegments, err := postgresInsertSegmentsQuery(segments)
+	if err != nil {
 		return err
 	}
-
-	if err := postgresInsertObject(ctx, ptx.tx, (*RawObject)(object)); err != nil {
+	err = dx.Do(ctx, ptx.tx, insertSegments, dx.Query{
+		Statement: postgresObjectInsertQuery(),
+		Args:      postgresObjectArguments((*RawObject)(object)),
+	})
+	if err != nil {
 		return Error.New("unable to insert object: %w", err)
 	}
 
@@ -1046,11 +1058,15 @@ func (ptx *postgresTransactionAdapter) precommitInsertObject(ctx context.Context
 func (ptx *postgresTransactionAdapter) precommitInsertOrUpdateObject(ctx context.Context, object *Object, segments []*Segment) (err error) {
 	defer mon.Task()(&ctx)(&err)
 
-	if err := ptx.precommitInsertSegments(ctx, segments); err != nil {
+	insertSegments, err := postgresInsertSegmentsQuery(segments)
+	if err != nil {
 		return err
 	}
-
-	if err := postgresInsertOrUpdateObject(ctx, ptx.tx, (*RawObject)(object)); err != nil {
+	err = dx.Do(ctx, ptx.tx, insertSegments, dx.Query{
+		Statement: postgresObjectInsertOrUpdateQuery(),
+		Args:      postgresObjectArguments((*RawObject)(object)),
+	})
+	if err != nil {
 		return Error.New("unable to insert or update object: %w", err)
 	}
 

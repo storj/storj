@@ -12,7 +12,6 @@ import (
 	"storj.io/common/storj"
 	"storj.io/common/uuid"
 	"storj.io/storj/shared/dbutil/dx"
-	"storj.io/storj/shared/tagsql"
 )
 
 type precommitTransactionAdapter interface {
@@ -189,44 +188,45 @@ func precommitQuery(ctx context.Context, opts PrecommitQuery, adapter precommitT
 	return adapter.precommitQuery(ctx, opts)
 }
 
-func (ptx *postgresTransactionAdapter) precommitQuery(ctx context.Context, opts PrecommitQuery) (*PrecommitInfo, error) {
+func (ptx *postgresTransactionAdapter) precommitQuery(ctx context.Context, opts PrecommitQuery) (_ *PrecommitInfo, err error) {
+	defer mon.Task()(&ctx)(&err)
+
 	var info PrecommitInfo
 	info.ObjectStream = opts.ObjectStream
 
-	// database timestamp, after the locations are locked, which makes the following statements read
-	// what the transactions that held the locks before committed. The timestamp is the
-	// transaction's start, which waiting for the locks doesn't change.
-	{
-		query, args := "SELECT "+postgresGenerateTimestampVersion, []any(nil)
-		if ptx.postgresAdapter.locksLocations() {
-			locs := append([]ObjectLocation{opts.ObjectStream.Location()}, opts.AlsoLock...)
-			from, lockArgs := postgresLockLocationsFrom(locationLockKeys(locs...), opts.Conditional)
-			query, args = query+from, lockArgs
-		}
-		err := ptx.tx.QueryRowContext(ctx, query, args...).Scan(&info.TimestampVersion)
-		if err != nil {
-			return nil, Error.Wrap(err)
-		}
+	// The queries are sent as one batch (see dx.Do). The first takes the locks of the locations
+	// and the database timestamp, which makes the following statements read what the transactions
+	// that held the locks before committed. The timestamp is the transaction's start, which
+	// waiting for the locks doesn't change.
+	queryTimestamp := dx.Query{
+		Statement: "SELECT " + postgresGenerateTimestampVersion,
+		Do:        dx.ScanRow(&info.TimestampVersion),
+	}
+	if ptx.postgresAdapter.locksLocations() {
+		locs := append([]ObjectLocation{opts.ObjectStream.Location()}, opts.AlsoLock...)
+		from, lockArgs := postgresLockLocationsFrom(locationLockKeys(locs...), opts.Conditional)
+		queryTimestamp.Statement += from
+		queryTimestamp.Args = lockArgs
 	}
 
-	// highest version
+	var queryHighest dx.Query
 	if !opts.ExcludeHighestVersion {
-		err := ptx.tx.QueryRowContext(ctx, `
-			SELECT version
-			FROM objects
-			WHERE (project_id, bucket_name, object_key) = ($1, $2, $3)
-				AND version > 0
-			ORDER BY version DESC
-			LIMIT 1
-		`, opts.ProjectID, opts.BucketName, opts.ObjectKey).Scan(&info.HighestVersion)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, Error.Wrap(err)
+		queryHighest = dx.Query{
+			Statement: `
+				SELECT version
+				FROM objects
+				WHERE (project_id, bucket_name, object_key) = ($1, $2, $3)
+					AND version > 0
+				ORDER BY version DESC
+				LIMIT 1`,
+			Args: []any{opts.ProjectID, opts.BucketName, opts.ObjectKey},
+			Do:   dx.ScanRowOptional(&info.HighestVersion),
 		}
 	}
 
-	// pending object
+	var pending PrecommitPendingObject
+	var queryPending, querySegments dx.Query
 	if opts.Pending {
-		var pending PrecommitPendingObject
 		values := []any{
 			&pending.CreatedAt,
 			&pending.Encryption, &pending.RetentionMode, &pending.RetainUntil,
@@ -255,125 +255,140 @@ func (ptx *postgresTransactionAdapter) precommitQuery(ctx context.Context, opts 
 			)
 		}
 
-		err := ptx.tx.QueryRowContext(ctx, `
-			SELECT created_at,
-				encryption,
-				retention_mode,
-				retain_until
-				`+additionalColumns+`
-			FROM objects
-			WHERE (project_id, bucket_name, object_key, version) = ($1, $2, $3, $4)
-				AND stream_id = $5
-				AND status = `+statusPending+`
-			ORDER BY version DESC
-			LIMIT 1
-		`, opts.ProjectID, opts.BucketName, opts.ObjectKey, opts.Version, opts.StreamID).
-			Scan(values...)
-		if errors.Is(err, sql.ErrNoRows) {
-			// TODO: should we return different error when the object is already committed?
-			return nil, ErrObjectNotFound.Wrap(Error.New("object with specified version and pending status is missing"))
-		}
-		if err != nil {
-			return nil, Error.Wrap(err)
-		}
-
-		info.Pending = &pending
-	}
-
-	// segments - query segments regardless of whether pending object was queried or excluded
-	if opts.Pending {
-		err := withRows(ptx.tx.QueryContext(ctx, `
-			SELECT position, encrypted_size, plain_offset, plain_size
-			FROM segments
-			WHERE stream_id = $1
-			ORDER BY position
-		`, opts.StreamID))(func(rows tagsql.Rows) error {
-			info.Segments = []PrecommitSegment{}
-			for rows.Next() {
-				var segment PrecommitSegment
-				if err := rows.Scan(&segment.Position, &segment.EncryptedSize, &segment.PlainOffset, &segment.PlainSize); err != nil {
-					return Error.Wrap(err)
+		queryPending = dx.Query{
+			Statement: `
+				SELECT created_at,
+					encryption,
+					retention_mode,
+					retain_until
+					` + additionalColumns + `
+				FROM objects
+				WHERE (project_id, bucket_name, object_key, version) = ($1, $2, $3, $4)
+					AND stream_id = $5
+					AND status = ` + statusPending + `
+				ORDER BY version DESC
+				LIMIT 1`,
+			Args: []any{opts.ProjectID, opts.BucketName, opts.ObjectKey, opts.Version, opts.StreamID},
+			Do: func(rows dx.Rows) error {
+				err := dx.ScanRow(values...)(rows)
+				if errors.Is(err, sql.ErrNoRows) {
+					// TODO: should we return different error when the object is already committed?
+					return ErrObjectNotFound.Wrap(Error.New("object with specified version and pending status is missing"))
 				}
-				info.Segments = append(info.Segments, segment)
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, Error.Wrap(err)
+				return err
+			},
+		}
+
+		// segments - query segments regardless of whether pending object was queried or excluded
+		querySegments = dx.Query{
+			Statement: `
+				SELECT position, encrypted_size, plain_offset, plain_size
+				FROM segments
+				WHERE stream_id = $1
+				ORDER BY position`,
+			Args: []any{opts.StreamID},
+			Do: func(rows dx.Rows) error {
+				info.Segments = []PrecommitSegment{}
+				for rows.Next() {
+					var segment PrecommitSegment
+					if err := rows.Scan(&segment.Position, &segment.EncryptedSize, &segment.PlainOffset, &segment.PlainSize); err != nil {
+						return Error.Wrap(err)
+					}
+					info.Segments = append(info.Segments, segment)
+				}
+				return nil
+			},
 		}
 	}
 
 	// highest visible
+	var queryHighestVisible dx.Query
 	if opts.HighestVisible {
-		err := ptx.tx.QueryRowContext(ctx, `
-			SELECT status, stream_id
-			FROM objects
-			WHERE (project_id, bucket_name, object_key) = ($1, $2, $3)
-				AND version > 0
-				AND status IN `+statusesVisible+`
-				-- clock_timestamp rather than now, which is when the transaction began, before it
-				-- waited for the location's lock.
-				AND (expires_at IS NULL OR expires_at > clock_timestamp())
-			ORDER BY version DESC
-			LIMIT 1
-		`, opts.ProjectID, opts.BucketName, opts.ObjectKey).Scan(&info.HighestVisible, &info.HighestVisibleStreamID)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, Error.Wrap(err)
+		queryHighestVisible = dx.Query{
+			Statement: `
+				SELECT status, stream_id
+				FROM objects
+				WHERE (project_id, bucket_name, object_key) = ($1, $2, $3)
+					AND version > 0
+					AND status IN ` + statusesVisible + `
+					-- clock_timestamp rather than now, which is when the transaction began, before it
+					-- waited for the location's lock.
+					AND (expires_at IS NULL OR expires_at > clock_timestamp())
+				ORDER BY version DESC
+				LIMIT 1`,
+			Args: []any{opts.ProjectID, opts.BucketName, opts.ObjectKey},
+			Do:   dx.ScanRowOptional(&info.HighestVisible, &info.HighestVisibleStreamID),
 		}
 	}
 
 	// unversioned
+	var queryUnversioned dx.Query
 	if opts.FullUnversioned {
-		err := withRows(ptx.tx.QueryContext(ctx, `
-			SELECT `+postgresObjectColumns()+`
-			FROM objects
-			WHERE (project_id, bucket_name, object_key) = ($1, $2, $3)
-				AND version > 0
-				AND status IN `+statusesUnversioned+`
-		`, opts.ProjectID, opts.BucketName, opts.ObjectKey))(func(rows tagsql.Rows) error {
-			for rows.Next() {
-				var unversioned RawObject
-				if err := rows.Scan(postgresObjectScan(&unversioned)...); err != nil {
-					return Error.Wrap(err)
+		queryUnversioned = dx.Query{
+			Statement: `
+				SELECT ` + postgresObjectColumns() + `
+				FROM objects
+				WHERE (project_id, bucket_name, object_key) = ($1, $2, $3)
+					AND version > 0
+					AND status IN ` + statusesUnversioned,
+			Args: []any{opts.ProjectID, opts.BucketName, opts.ObjectKey},
+			Do: func(rows dx.Rows) error {
+				for rows.Next() {
+					var unversioned RawObject
+					if err := rows.Scan(postgresObjectScan(&unversioned)...); err != nil {
+						return Error.Wrap(err)
+					}
+					if info.FullUnversioned != nil {
+						logMultipleCommittedVersionsError(ptx.postgresAdapter.log, opts.ObjectStream.Location())
+						return Error.New(multipleCommittedVersionsErrMsg)
+					}
+					info.FullUnversioned = &unversioned
+					info.Unversioned = PrecommitUnversionedObjectFromObject(&unversioned)
 				}
-				if info.FullUnversioned != nil {
-					logMultipleCommittedVersionsError(ptx.postgresAdapter.log, opts.ObjectStream.Location())
-					return Error.New(multipleCommittedVersionsErrMsg)
-				}
-				info.FullUnversioned = &unversioned
-				info.Unversioned = PrecommitUnversionedObjectFromObject(&unversioned)
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, Error.Wrap(err)
+				return nil
+			},
 		}
 	} else if opts.Unversioned {
-		err := withRows(ptx.tx.QueryContext(ctx, `
-			SELECT version, stream_id, retention_mode, retain_until,
-				created_at, status, total_encrypted_size
-			FROM objects
-			WHERE (project_id, bucket_name, object_key) = ($1, $2, $3)
-				AND version > 0
-				AND status IN `+statusesUnversioned+`
-		`, opts.ProjectID, opts.BucketName, opts.ObjectKey))(func(rows tagsql.Rows) error {
-			for rows.Next() {
-				var unversioned PrecommitUnversionedObject
-				if err := rows.Scan(&unversioned.Version, &unversioned.StreamID, &unversioned.RetentionMode, &unversioned.RetainUntil,
-					&unversioned.CreatedAt, &unversioned.Status, &unversioned.TotalEncryptedSize); err != nil {
-					return Error.Wrap(err)
+		queryUnversioned = dx.Query{
+			Statement: `
+				SELECT version, stream_id, retention_mode, retain_until,
+					created_at, status, total_encrypted_size
+				FROM objects
+				WHERE (project_id, bucket_name, object_key) = ($1, $2, $3)
+					AND version > 0
+					AND status IN ` + statusesUnversioned,
+			Args: []any{opts.ProjectID, opts.BucketName, opts.ObjectKey},
+			Do: func(rows dx.Rows) error {
+				for rows.Next() {
+					var unversioned PrecommitUnversionedObject
+					if err := rows.Scan(&unversioned.Version, &unversioned.StreamID, &unversioned.RetentionMode, &unversioned.RetainUntil,
+						&unversioned.CreatedAt, &unversioned.Status, &unversioned.TotalEncryptedSize); err != nil {
+						return Error.Wrap(err)
+					}
+					if info.Unversioned != nil {
+						logMultipleCommittedVersionsError(ptx.postgresAdapter.log, opts.ObjectStream.Location())
+						return Error.New(multipleCommittedVersionsErrMsg)
+					}
+					info.Unversioned = &unversioned
 				}
-				if info.Unversioned != nil {
-					logMultipleCommittedVersionsError(ptx.postgresAdapter.log, opts.ObjectStream.Location())
-					return Error.New(multipleCommittedVersionsErrMsg)
-				}
-				info.Unversioned = &unversioned
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, Error.Wrap(err)
+				return nil
+			},
 		}
+	}
+
+	err = dx.Do(ctx, ptx.tx,
+		queryTimestamp,
+		queryHighest,
+		queryPending,
+		querySegments,
+		queryHighestVisible,
+		queryUnversioned,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if opts.Pending {
+		info.Pending = &pending
 	}
 
 	if hook := ptx.postgresAdapter.config.TestingAfterPrecommitQuery; hook != nil {
