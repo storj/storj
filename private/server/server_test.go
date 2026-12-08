@@ -5,6 +5,7 @@ package server_test
 
 import (
 	"context"
+	"crypto/tls"
 	"net"
 	"os"
 	"strconv"
@@ -184,6 +185,7 @@ func TestHybridConnector_QUICOnly(t *testing.T) {
 		conn, err := connector.DialContext(ctx, tlsOptions.ClientTLSConfig(sat.ID()), sat.Addr())
 		require.NoError(t, err)
 		require.Equal(t, "udp", conn.LocalAddr().Network())
+		requireHybridKeyExchange(t, conn, "quic")
 		require.NoError(t, conn.Close())
 	})
 }
@@ -209,6 +211,7 @@ func TestHybridConnector_TCPOnly(t *testing.T) {
 		conn, err := connector.DialContext(ctx, tlsOptions.ClientTLSConfig(sat.ID()), sat.Addr())
 		require.NoError(t, err)
 		require.Equal(t, "tcp", conn.LocalAddr().Network())
+		requireHybridKeyExchange(t, conn, "tcp")
 		require.NoError(t, conn.Close())
 	})
 }
@@ -231,4 +234,20 @@ func TestServer_Stats(t *testing.T) {
 
 		require.Equal(t, count, 2)
 	})
+}
+
+// requireHybridKeyExchange checks that the connection negotiated the hybrid
+// post-quantum key exchange, and that the server counted it.
+func requireHybridKeyExchange(t *testing.T, conn rpc.ConnectorConn, kind string) {
+	require.Equal(t, uint16(tls.VersionTLS13), conn.ConnectionState().Version)
+	require.Equal(t, tls.X25519MLKEM768, conn.ConnectionState().CurveID)
+
+	var found bool
+	monkit.Default.Stats(func(key monkit.SeriesKey, field string, val float64) {
+		if key.Measurement == "tls_handshake" && field == "total" &&
+			key.Tags.Get("kind") == kind && key.Tags.Get("curve") == "X25519MLKEM768" && val > 0 {
+			found = true
+		}
+	})
+	require.True(t, found, "no tls_handshake metric for %s with X25519MLKEM768", kind)
 }

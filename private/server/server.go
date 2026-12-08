@@ -350,7 +350,7 @@ func (p *Server) Run(ctx context.Context) (err error) {
 	if p.publicUDPConn != nil {
 		// TODO: we goofed here. we need something like a drpcmigrate.ListenMux
 		// for UDP packets.
-		publicQUICListener, err := quic.NewListener(p.publicUDPConn, p.tlsOptions.ServerTLSConfig(), nil)
+		publicQUICListener, err := quic.NewListener(p.publicUDPConn, withHandshakeMetrics(p.tlsOptions.ServerTLSConfig(), "quic"), nil)
 		if err != nil {
 			return err
 		}
@@ -385,7 +385,7 @@ func (p *Server) Run(ctx context.Context) (err error) {
 			noiseOpts.ResponderFirstMessageValidator = debouncer.ResponderFirstMessageValidator
 		}
 
-		publicTLSDRPCListener = tls.NewListener(tlsMux, p.tlsOptions.ServerTLSConfig())
+		publicTLSDRPCListener = tls.NewListener(tlsMux, withHandshakeMetrics(p.tlsOptions.ServerTLSConfig(), "tcp"))
 		publicNoiseDRPCListener = noiseconn.NewListenerWithOptions(
 			publicLMux.Route(noise.Header),
 			p.noiseConf,
