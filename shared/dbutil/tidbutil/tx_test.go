@@ -6,6 +6,7 @@ package tidbutil_test
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -780,4 +781,190 @@ func TestWithTx_CanceledContext(t *testing.T) {
 	require.NoError(t, rows.Err())
 	require.NoError(t, rows.Close())
 	require.Equal(t, []int{3}, ids)
+}
+
+// TestWithTx_QueuedWritesRunInOrder checks that writes queued with EnqueueExec are
+// sent in front of the next statement, so the statements run in the order they
+// were made, and that a failed affected-row check fails that statement.
+func TestWithTx_QueuedWritesRunInOrder(t *testing.T) {
+	connstr, _, _ := strings.Cut(dbtest.PickTiDB(t), "!!master=")
+
+	ctx := testcontext.New(t)
+
+	testDB, err := tidbutil.OpenUnique(ctx, connstr, "batchtx_order")
+	require.NoError(t, err)
+	defer ctx.Check(testDB.Close)
+
+	_, err = testDB.DB.ExecContext(ctx, `CREATE TABLE t (id INT PRIMARY KEY)`)
+	require.NoError(t, err)
+
+	require.NoError(t, tidbutil.WithTx(ctx, testDB.DB, func(ctx context.Context, tx *tidbutil.Tx) error {
+		tx.EnqueueExec(`INSERT INTO t (id) VALUES (1)`)
+		var n int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM t`).Scan(&n); err != nil {
+			return err
+		}
+		require.Equal(t, 1, n)
+
+		// Reordered, the insert would fail on the row that the delete removes.
+		tx.EnqueueExec(`DELETE FROM t WHERE id = 1`)
+		result, err := tx.ExecContext(ctx, `INSERT INTO t (id) VALUES (1)`)
+		if err != nil {
+			return err
+		}
+		affected, err := result.RowsAffected()
+		require.NoError(t, err)
+		require.EqualValues(t, 1, affected)
+		return nil
+	}))
+
+	err = tidbutil.WithTx(ctx, testDB.DB, func(ctx context.Context, tx *tidbutil.Tx) error {
+		tx.EnqueueExecExpectAffectedCount(1, "missing row delete", `DELETE FROM t WHERE id = 2`)
+		_, err := tx.ExecContext(ctx, `INSERT INTO t (id) VALUES (3)`)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "missing row delete")
+		require.Contains(t, err.Error(), "affected 0")
+		return err
+	})
+	require.Error(t, err)
+
+	var ids []int
+	rows, err := testDB.DB.QueryContext(ctx, `SELECT id FROM t ORDER BY id`)
+	require.NoError(t, err)
+	for rows.Next() {
+		var id int
+		require.NoError(t, rows.Scan(&id))
+		ids = append(ids, id)
+	}
+	require.NoError(t, rows.Err())
+	require.NoError(t, rows.Close())
+	require.Equal(t, []int{1}, ids)
+}
+
+// TestWithTx_QueuedWritesBeforeBatches checks that queued writes sent in front of a dx.Do batch
+// don't hide its results, and that CommitWithResults fails once a statement sent some of the
+// writes, rather than report fewer results than callers expect.
+func TestWithTx_QueuedWritesBeforeBatches(t *testing.T) {
+	connstr, _, _ := strings.Cut(dbtest.PickTiDB(t), "!!master=")
+
+	ctx := testcontext.New(t)
+
+	testDB, err := tidbutil.OpenUnique(ctx, connstr, "batchtx_before_batches")
+	require.NoError(t, err)
+	defer ctx.Check(testDB.Close)
+
+	_, err = testDB.DB.ExecContext(ctx, `CREATE TABLE t (id INT PRIMARY KEY)`)
+	require.NoError(t, err)
+
+	require.NoError(t, tidbutil.WithTx(ctx, testDB.DB, func(ctx context.Context, tx *tidbutil.Tx) error {
+		tx.EnqueueExecExpectAffectedCount(1, "first insert", `INSERT INTO t (id) VALUES (1)`)
+		tx.EnqueueExec(`INSERT INTO t (id) VALUES (2)`)
+		var n, highest int
+		if err := dx.Do(ctx, tx,
+			dx.Query{Statement: `SELECT COUNT(*) FROM t`, Do: dx.ScanRow(&n)},
+			dx.Query{Statement: `SELECT MAX(id) FROM t`, Do: dx.ScanRow(&highest)},
+		); err != nil {
+			return err
+		}
+		require.Equal(t, 2, n)
+		require.Equal(t, 2, highest)
+		return nil
+	}))
+
+	err = tidbutil.WithTx(ctx, testDB.DB, func(ctx context.Context, tx *tidbutil.Tx) error {
+		tx.EnqueueExec(`INSERT INTO t (id) VALUES (3)`)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO t (id) VALUES (4)`); err != nil {
+			return err
+		}
+		tx.EnqueueExec(`DELETE FROM t WHERE id IN (3, 4)`)
+		_, err := tx.CommitWithResults(ctx)
+		return err
+	})
+	require.Error(t, err)
+	require.False(t, tidbutil.IsAfterCommit(err))
+
+	var n int
+	require.NoError(t, testDB.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM t`).Scan(&n))
+	require.Equal(t, 2, n)
+}
+
+// TestWithTx_FailedQueuedWrites checks that a transaction whose queued writes failed doesn't
+// commit, even if fn ignores the error of the statement that carried them, since TiDB keeps the
+// transaction open without them.
+func TestWithTx_FailedQueuedWrites(t *testing.T) {
+	connstr, _, _ := strings.Cut(dbtest.PickTiDB(t), "!!master=")
+
+	ctx := testcontext.New(t)
+
+	testDB, err := tidbutil.OpenUnique(ctx, connstr, "batchtx_failed")
+	require.NoError(t, err)
+	defer ctx.Check(testDB.Close)
+
+	_, err = testDB.DB.ExecContext(ctx, `CREATE TABLE t (id INT PRIMARY KEY)`)
+	require.NoError(t, err)
+	_, err = testDB.DB.ExecContext(ctx, `INSERT INTO t (id) VALUES (1)`)
+	require.NoError(t, err)
+
+	requireDuplicate := func(t *testing.T, err error) {
+		var mysqlErr *mysql.MySQLError
+		require.ErrorAs(t, err, &mysqlErr)
+		require.EqualValues(t, 1062, mysqlErr.Number)
+	}
+
+	// Statements after the failed write fail with its error, rather than costing a round trip.
+	err = tidbutil.WithTx(ctx, testDB.DB, func(ctx context.Context, tx *tidbutil.Tx) error {
+		tx.EnqueueExec(`INSERT INTO t (id) VALUES (1)`)
+		_, err := tx.ExecContext(ctx, `INSERT INTO t (id) VALUES (2)`)
+		requireDuplicate(t, err)
+		_, err = tx.ExecContext(ctx, `INSERT INTO t (id) VALUES (3)`)
+		requireDuplicate(t, err)
+		return nil
+	})
+	requireDuplicate(t, err)
+
+	err = tidbutil.WithTx(ctx, testDB.DB, func(ctx context.Context, tx *tidbutil.Tx) error {
+		tx.EnqueueExec(`INSERT INTO t (id) VALUES (1)`)
+		rows, err := tx.QueryContext(ctx, `SELECT id FROM t`)
+		requireDuplicate(t, err)
+		require.Nil(t, rows)
+		return nil
+	})
+	requireDuplicate(t, err)
+
+	// Only the writes' error is reported, whether or not fn returns the query's.
+	for _, swallow := range []bool{true, false} {
+		err = tidbutil.WithTx(ctx, testDB.DB, func(ctx context.Context, tx *tidbutil.Tx) error {
+			tx.EnqueueExec(`INSERT INTO t (id) VALUES (4)`)
+			tx.EnqueueExecExpectAffectedCount(1, "missing row delete", `DELETE FROM t WHERE id = 5`)
+			var n int
+			err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM t`).Scan(&n)
+			require.ErrorIs(t, err, context.Canceled)
+			if swallow {
+				return nil
+			}
+			return fmt.Errorf("count: %w", err)
+		})
+		require.Error(t, err)
+		require.NotErrorIs(t, err, context.Canceled)
+		require.Contains(t, err.Error(), "missing row delete affected 0, expected 1")
+	}
+
+	err = tidbutil.WithTx(ctx, testDB.DB, func(ctx context.Context, tx *tidbutil.Tx) error {
+		tx.EnqueueExec(`INSERT INTO t (id) VALUES (1)`)
+		_, _ = tx.ExecContext(ctx, `INSERT INTO t (id) VALUES (6)`)
+		return tx.CommitWithExec(ctx, `INSERT INTO t (id) VALUES (7)`)
+	})
+	requireDuplicate(t, err)
+
+	var ids []int
+	rows, err := testDB.DB.QueryContext(ctx, `SELECT id FROM t ORDER BY id`)
+	require.NoError(t, err)
+	for rows.Next() {
+		var id int
+		require.NoError(t, rows.Scan(&id))
+		ids = append(ids, id)
+	}
+	require.NoError(t, rows.Err())
+	require.NoError(t, rows.Close())
+	require.Equal(t, []int{1}, ids)
 }

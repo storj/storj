@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -81,6 +82,81 @@ func TestWithTx(t *testing.T) {
 			}))
 			require.Equal(t, 3, n)
 			require.Equal(t, 2, count(t))
+		})
+
+		t.Run("queued writes run in order", func(t *testing.T) {
+			require.NoError(t, pgxutil.WithTx(ctx, db.DB, func(ctx context.Context, tx *pgxutil.Tx) error {
+				tx.EnqueueExec(`INSERT INTO items VALUES (20, 'twenty')`)
+				var n int
+				if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM items WHERE id = 20`).Scan(&n); err != nil {
+					return err
+				}
+				require.Equal(t, 1, n)
+
+				// Reordered, the insert would fail on the row that the delete removes.
+				tx.EnqueueExec(`DELETE FROM items WHERE id = 20`)
+				result, err := tx.ExecContext(ctx, `INSERT INTO items VALUES (20, 'again')`)
+				if err != nil {
+					return err
+				}
+				affected, err := result.RowsAffected()
+				require.NoError(t, err)
+				require.EqualValues(t, 1, affected)
+
+				tx.EnqueueExec(`INSERT INTO items VALUES (21, 'twenty-one')`)
+				if err := dx.Do(ctx, tx, dx.Query{Statement: `SELECT COUNT(*) FROM items WHERE id >= 20`, Do: dx.ScanRow(&n)}); err != nil {
+					return err
+				}
+				require.Equal(t, 2, n)
+				return nil
+			}))
+			require.Equal(t, 4, count(t))
+			_, err := db.ExecContext(ctx, `DELETE FROM items WHERE id >= 20`)
+			require.NoError(t, err)
+		})
+
+		t.Run("queued write fails at the next statement", func(t *testing.T) {
+			err := pgxutil.WithTx(ctx, db.DB, func(ctx context.Context, tx *pgxutil.Tx) error {
+				tx.EnqueueExec(`INSERT INTO items VALUES (1, 'duplicate')`)
+				_, err := tx.ExecContext(ctx, `INSERT INTO items VALUES (30, 'thirty')`)
+				requireUniqueViolation(t, err)
+				return err
+			})
+			requireUniqueViolation(t, err)
+			require.Equal(t, 2, count(t))
+		})
+
+		t.Run("queued write fails before a query", func(t *testing.T) {
+			err := pgxutil.WithTx(ctx, db.DB, func(ctx context.Context, tx *pgxutil.Tx) error {
+				tx.EnqueueExec(`INSERT INTO items VALUES (1, 'duplicate')`)
+				rows, err := tx.QueryContext(ctx, `SELECT id FROM items`)
+				requireUniqueViolation(t, err)
+				require.Nil(t, rows)
+				return err
+			})
+			requireUniqueViolation(t, err)
+			require.Equal(t, 2, count(t))
+		})
+
+		t.Run("queued write fails before a row query", func(t *testing.T) {
+			for _, swallow := range []bool{true, false} {
+				err := pgxutil.WithTx(ctx, db.DB, func(ctx context.Context, tx *pgxutil.Tx) error {
+					tx.EnqueueExec(`INSERT INTO items VALUES (1, 'duplicate')`)
+					var n int
+					err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM items`).Scan(&n)
+					// pgx reports the canceled query as a bad connection, and CockroachDB's driver as canceled.
+					require.True(t, errors.Is(err, driver.ErrBadConn) || errors.Is(err, context.Canceled), err)
+					if swallow {
+						return nil
+					}
+					return fmt.Errorf("count: %w", err)
+				})
+				// Only the write's error is reported, whether or not fn returns the query's.
+				requireUniqueViolation(t, err)
+				require.NotErrorIs(t, err, context.Canceled)
+				require.NotErrorIs(t, err, driver.ErrBadConn)
+				require.Equal(t, 2, count(t))
+			}
 		})
 
 		t.Run("failed begin fails the transaction", func(t *testing.T) {

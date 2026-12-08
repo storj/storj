@@ -23,15 +23,15 @@ type BucketEvent struct {
 }
 
 // enqueueBucketEvent buffers an insert of one or more BucketEvent rows into the
-// bucket eventing outbox, flushed together with the transaction's COMMIT and
+// bucket eventing outbox, sent with the transaction's next statement or COMMIT and
 // discarded if the transaction is rolled back.
 func (tx *tidbTransactionAdapter) enqueueBucketEvent(events ...BucketEvent) {
 	tidbEnqueueBucketEvent(tx.tx, events...)
 }
 
 // enqueueBucketEvent buffers an insert of one or more BucketEvent rows into the
-// bucket eventing outbox on tx. The insert is flushed together with the
-// transaction's COMMIT; if the transaction is rolled back it is discarded.
+// bucket eventing outbox on tx. The insert is sent with the transaction's next
+// statement or COMMIT; if the transaction is rolled back it is discarded.
 func tidbEnqueueBucketEvent(tx *tidbutil.Tx, events ...BucketEvent) {
 	if len(events) == 0 {
 		return

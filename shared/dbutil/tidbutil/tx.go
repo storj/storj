@@ -60,9 +60,10 @@ type TxOptions struct {
 //   - folds the isolation level and BEGIN into the first statement it sends,
 //     rather than spending a round trip on each,
 //   - buffers writes enqueued with EnqueueExec / EnqueueExecExpectAffectedCount and
-//     dispatches them together with COMMIT in a single round trip — the
-//     affected-row check is enforced by an in-statement guard, so it costs no
-//     extra round trip either, and
+//     sends them in front of the next statement, or with COMMIT, in the same round
+//     trip. The affected-row check is enforced by an in-statement guard, so it costs
+//     no extra round trip either. A statement that fails while carrying them fails
+//     the transaction, because TiDB keeps it open without the writes, and
 //   - can fold COMMIT into a final query or exec via CommitWithQuery /
 //     CommitWithExec, so the last operation does not cost an extra round trip.
 //
@@ -75,10 +76,15 @@ type Tx struct {
 	started   bool
 	committed bool
 	pending   []batchStatement
+	// sentEarly is whether a statement sent queued writes before the commit.
+	sentEarly bool
+	// err is the error of a statement that carried queued writes, which fails the transaction
+	// whatever fn returns, since TiDB keeps it open without them.
+	err error
 }
 
 // batchStatement is a write enqueued by EnqueueExec / EnqueueExecExpectAffectedCount
-// until commit time. When checked, the statement must affect exactly expectRows;
+// until it's sent. When checked, the statement must affect exactly expectRows;
 // desc labels it in the guard's failure message.
 type batchStatement struct {
 	statement  string
@@ -106,35 +112,73 @@ func (tx *Tx) prefix() string {
 	return tx.prelude
 }
 
-// ExecContext runs query within the transaction.
-//
-// On the first statement sent on the connection it folds the isolation+BEGIN
-// prelude in front of query, opening the transaction in the same round trip.
-func (tx *Tx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	return tx.conn.ExecContext(ctx, tx.prefix()+query, args...)
+// send passes query to run, preceded by the isolation+BEGIN prelude on the first statement and by
+// the writes queued since the last statement, with their affected-row guard. writeIndexes are the
+// positions of the writes' results (see buildFinal). If run fails while carrying queued writes, the
+// transaction fails, since TiDB keeps it open without them.
+func (tx *Tx) send(ctx context.Context, query string, args []any, run func(query string, args []any) error) (writeIndexes []int, err error) {
+	if tx.err != nil {
+		return nil, tx.err
+	}
+	carried := len(tx.pending) > 0
+	if carried {
+		tx.sentEarly = true
+	}
+	head, headArgs, hasGuard, writeIndexes := tx.buildFinal()
+	if err := run(head+query, append(headArgs, args...)); err != nil {
+		err = tx.finalizeErr(ctx, hasGuard, err)
+		if carried {
+			tx.err = err
+		}
+		return nil, err
+	}
+	return writeIndexes, nil
 }
 
-// QueryContext runs query within the transaction.
-//
-// On the first statement sent on the connection it folds the isolation+BEGIN
-// prelude in front of query, opening the transaction in the same round trip.
+// ExecContext runs query within the transaction, in the same round trip as the
+// BEGIN prelude, on the first statement, and the writes queued before it.
+func (tx *Tx) ExecContext(ctx context.Context, query string, args ...any) (result sql.Result, err error) {
+	_, err = tx.send(ctx, query, args, func(query string, args []any) (err error) {
+		result, err = tx.conn.ExecContext(ctx, query, args...)
+		return err
+	})
+	return result, err
+}
+
+// QueryContext runs query within the transaction, in the same round trip as the
+// BEGIN prelude, on the first statement, and the writes queued before it.
 func (tx *Tx) QueryContext(ctx context.Context, query string, args ...any) (tagsql.Rows, error) {
-	// When the prelude is folded in, the MySQL driver fast-forwards past the
-	// OK-packets of the leading SET/BEGIN to the query's own result set.
-	return tx.conn.QueryContext(ctx, tx.prefix()+query, args...)
+	// The MySQL driver fast-forwards past the OK-packets of the statements in front
+	// of query to the query's own result set.
+	var rows tagsql.Rows
+	_, err := tx.send(ctx, query, args, func(query string, args []any) (err error) {
+		rows, err = tx.conn.QueryContext(ctx, query, args...)
+		return err
+	})
+	return rows, err
 }
 
-// QueryRowContext runs query within the transaction and returns the first row.
-//
-// On the first statement sent on the connection it folds the isolation+BEGIN
-// prelude in front of query, opening the transaction in the same round trip.
+// QueryRowContext runs query within the transaction and returns the first row, in
+// the same round trip as the BEGIN prelude, on the first statement. The writes
+// queued before it cost a round trip of their own, since a *sql.Row can't report
+// their failure.
 func (tx *Tx) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	if len(tx.pending) > 0 {
+		_, _ = tx.ExecContext(ctx, "DO 0")
+	}
+	if tx.err != nil {
+		// Fail the query rather than run it without the writes. WithTx returns tx.err.
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		return tx.conn.QueryRowContext(canceled, query, args...)
+	}
 	return tx.conn.QueryRowContext(ctx, tx.prefix()+query, args...)
 }
 
-// EnqueueExec buffers a write to be dispatched together with COMMIT in a single
-// round trip. Enqueued statements always run last, after every direct Exec/Query
-// call, so only enqueue writes that no later read in the transaction depends on.
+// EnqueueExec buffers a write, which is sent with the next statement of the
+// transaction, or with COMMIT, in front of it, so the writes run in order without
+// a round trip of their own. QueryRowContext can't carry them, so read with
+// QueryContext or dx.Do after it.
 func (tx *Tx) EnqueueExec(statement string, args ...any) {
 	if tx.committed {
 		panic("tidbutil.Tx already committed")
@@ -143,10 +187,10 @@ func (tx *Tx) EnqueueExec(statement string, args ...any) {
 }
 
 // EnqueueExecExpectAffectedCount is like EnqueueExec but the enqueued statement must affect
-// exactly expectRows rows; otherwise the commit is aborted and rolled back and
-// the error names desc with the actual and expected counts. The check is a guard
-// folded into the same multi-statement as COMMIT, so a checked write costs no
-// extra round trip.
+// exactly expectRows rows; otherwise the statement it's sent with fails, the
+// transaction is rolled back, and the error names desc with the actual and expected
+// counts. The check is a guard folded into the same multi-statement, so a checked
+// write costs no extra round trip.
 //
 // Multiple checked writes are each enforced independently, but if more than one
 // fails only the first (in enqueue order) is named in the error.
@@ -253,16 +297,16 @@ func (tx *Tx) finalizeErr(ctx context.Context, hasGuard bool, execErr error) err
 func (tx *Tx) commit(ctx context.Context) (err error) {
 	defer mon.Task()(&ctx)(&err)
 
-	if tx.committed {
-		return nil
-	}
-	if !tx.started && len(tx.pending) == 0 {
+	if tx.committed || !tx.started && len(tx.pending) == 0 {
 		return nil
 	}
 
-	head, args, hasGuard, _ := tx.buildFinal()
-	if _, err := tx.conn.ExecContext(ctx, head+"COMMIT", args...); err != nil {
-		return tx.finalizeErr(ctx, hasGuard, err)
+	_, err = tx.send(ctx, "COMMIT", nil, func(query string, args []any) error {
+		_, err := tx.conn.ExecContext(ctx, query, args...)
+		return err
+	})
+	if err != nil {
+		return err
 	}
 	tx.committed = true
 	return nil
@@ -283,7 +327,8 @@ type StatementResult struct {
 // round trip — exactly like the commit WithTx performs implicitly — and
 // returns one StatementResult per EnqueueExec / EnqueueExecExpectAffectedCount call,
 // in call order. Use it when a enqueued write needs its AUTO_INCREMENT id or
-// affected-row count returned to Go.
+// affected-row count returned to Go. It fails if a statement sent some of the writes
+// earlier, since their results are gone.
 //
 // Unlike the implicit commit it runs the batch at the driver layer (Conn.Raw),
 // because database/sql's Result wrapper hides the mysql driver's per-statement
@@ -302,11 +347,17 @@ func (tx *Tx) CommitWithResults(ctx context.Context) (_ []StatementResult, err e
 	if tx.committed {
 		return nil, errs.New("tidbutil.Tx already committed")
 	}
+	if tx.sentEarly {
+		return nil, errs.New("tidbutil.Tx: CommitWithResults after a statement sent queued writes")
+	}
 
-	head, args, hasGuard, writeIndexes := tx.buildFinal()
-	res, err := tx.execRaw(ctx, head+"COMMIT", args)
+	var res Result
+	writeIndexes, err := tx.send(ctx, "COMMIT", nil, func(query string, args []any) (err error) {
+		res, err = tx.execRaw(ctx, query, args)
+		return err
+	})
 	if err != nil {
-		return nil, tx.finalizeErr(ctx, hasGuard, err)
+		return nil, err
 	}
 	tx.committed = true
 
@@ -424,11 +475,12 @@ func (tx *Tx) CommitWithExec(ctx context.Context, statement string, args ...any)
 	if tx.committed {
 		return errs.New("tidbutil.Tx already committed")
 	}
-
-	head, hargs, hasGuard, _ := tx.buildFinal()
-	hargs = append(hargs, args...)
-	if _, err := tx.conn.ExecContext(ctx, head+statement+";COMMIT", hargs...); err != nil {
-		return tx.finalizeErr(ctx, hasGuard, err)
+	_, err = tx.send(ctx, statement+";COMMIT", args, func(query string, args []any) error {
+		_, err := tx.conn.ExecContext(ctx, query, args...)
+		return err
+	})
+	if err != nil {
+		return err
 	}
 	tx.committed = true
 	return nil
@@ -458,14 +510,14 @@ func (tx *Tx) CommitWithQuery(ctx context.Context, query string, args []any, sca
 	if tx.committed {
 		return errs.New("tidbutil.Tx already committed")
 	}
-
-	head, hargs, hasGuard, _ := tx.buildFinal()
-	hargs = append(hargs, args...)
-	rows, err := tx.conn.QueryContext(ctx, head+query+";COMMIT", hargs...)
+	var rows tagsql.Rows
+	_, err = tx.send(ctx, query+";COMMIT", args, func(query string, args []any) (err error) {
+		rows, err = tx.conn.QueryContext(ctx, query, args...)
+		return err
+	})
 	if err != nil {
-		// A enqueued write or its guard failed before the query; the transaction
-		// is still open and will be rolled back by WithTx.
-		return tx.finalizeErr(ctx, hasGuard, err)
+		// The transaction is still open and WithTx rolls it back.
+		return err
 	}
 	// The query ran and COMMIT is queued behind it in the same stream: it runs as
 	// the rows are drained below and cannot be rolled back, so mark the
@@ -667,7 +719,13 @@ func runTxOnce(ctx context.Context, db tagsql.DB, prelude string, fn func(ctx co
 		}
 	}()
 
-	if fnErr := fn(ctx, tx); fnErr != nil {
+	fnErr := fn(ctx, tx)
+	if tx.err != nil {
+		// Report only the failed writes, since fn's error follows from them, such as a canceled
+		// query that callers would otherwise see as canceled.
+		fnErr = tx.err
+	}
+	if fnErr != nil {
 		rbErr := tx.rollback(ctx)
 		done, drop = true, rbErr != nil
 		return errs.Combine(fnErr, rbErr)

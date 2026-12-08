@@ -19,8 +19,8 @@ import (
 )
 
 // Tx is a Postgres or CockroachDB transaction that costs fewer round trips than a tagsql.Tx,
-// like tidbutil.Tx on TiDB. It sends BEGIN together with its first batch (see SendBatch), and the
-// writes queued with EnqueueExec together with COMMIT.
+// like tidbutil.Tx on TiDB. It sends BEGIN, and the writes queued with EnqueueExec, in front of its
+// next batch (see SendBatch) or exec, or with COMMIT.
 //
 // A Tx runs on one pinned connection, and WithTx commits or rolls it back. It isn't safe for
 // concurrent use.
@@ -29,7 +29,8 @@ type Tx struct {
 	conn    tagsql.Conn
 	started bool
 	pending pgx.Batch
-	// err is the error opening the transaction, which fails it whatever fn returns.
+	// err is the error sending BEGIN or the queued writes, which fails the transaction whatever fn
+	// returns.
 	err error
 }
 
@@ -38,38 +39,52 @@ var _ tagsql.ExecQueryer = (*Tx)(nil)
 // Name returns the driver name of the database.
 func (tx *Tx) Name() string { return tx.name }
 
-// begin opens the transaction with its own round trip, if no statement opened it yet.
-func (tx *Tx) begin(ctx context.Context) error {
-	if tx.err != nil || tx.started {
+// due returns whether BEGIN or queued writes must be sent before the next statement.
+func (tx *Tx) due() bool { return !tx.started || tx.pending.Len() > 0 }
+
+// sendDue sends BEGIN and the queued writes, if they're due, with their own round trip.
+func (tx *Tx) sendDue(ctx context.Context) error {
+	if tx.err != nil || !tx.due() {
 		return tx.err
 	}
-	if _, err := tx.conn.ExecContext(ctx, "BEGIN"); err != nil {
-		tx.err = Error.Wrap(err)
-		return tx.err
-	}
-	tx.started = true
-	return nil
+	return tx.SendBatch(ctx, &pgx.Batch{}, func(pgx.BatchResults) error { return nil })
 }
 
-// ExecContext runs query within the transaction.
+// ExecContext runs query within the transaction, in the same round trip as BEGIN and the queued
+// writes, if they're due.
 func (tx *Tx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	if err := tx.begin(ctx); err != nil {
+	if tx.err != nil {
+		return nil, tx.err
+	}
+	if !tx.due() {
+		return tx.conn.ExecContext(ctx, query, args...)
+	}
+	var batch pgx.Batch
+	batch.Queue(query, args...)
+	var tag pgconn.CommandTag
+	err := tx.SendBatch(ctx, &batch, func(results pgx.BatchResults) (err error) {
+		tag, err = results.Exec()
+		return Error.Wrap(err)
+	})
+	if err != nil {
 		return nil, err
 	}
-	return tx.conn.ExecContext(ctx, query, args...)
+	return driver.RowsAffected(tag.RowsAffected()), nil
 }
 
-// QueryContext runs query within the transaction.
+// QueryContext runs query within the transaction, after BEGIN and the queued writes, which cost a
+// round trip of their own if they're due.
 func (tx *Tx) QueryContext(ctx context.Context, query string, args ...any) (tagsql.Rows, error) {
-	if err := tx.begin(ctx); err != nil {
+	if err := tx.sendDue(ctx); err != nil {
 		return nil, err
 	}
 	return tx.conn.QueryContext(ctx, query, args...)
 }
 
-// QueryRowContext runs query within the transaction.
+// QueryRowContext runs query within the transaction, after BEGIN and the queued writes, which cost
+// a round trip of their own if they're due.
 func (tx *Tx) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
-	if err := tx.begin(ctx); err != nil {
+	if err := tx.sendDue(ctx); err != nil {
 		// A *sql.Row can't carry err, so the query runs with a canceled context, which fails it
 		// rather than running it outside the transaction, and WithTx returns err.
 		canceled, cancel := context.WithCancel(ctx)
@@ -80,7 +95,8 @@ func (tx *Tx) QueryRowContext(ctx context.Context, query string, args ...any) *s
 }
 
 // SendBatch sends batch in one round trip, preceded by BEGIN if no statement opened the
-// transaction yet, and passes its results to read. A statement that fails fails the transaction.
+// transaction yet and by the queued writes, and passes its results to read. A statement that fails
+// fails the transaction.
 func (tx *Tx) SendBatch(ctx context.Context, batch *pgx.Batch, read func(pgx.BatchResults) error) (err error) {
 	defer mon.Task()(&ctx)(&err)
 
@@ -89,10 +105,14 @@ func (tx *Tx) SendBatch(ctx context.Context, batch *pgx.Batch, read func(pgx.Bat
 	}
 
 	begins := !tx.started
+	pending := tx.pending
+	tx.pending = pgx.Batch{}
+
 	var full pgx.Batch
 	if begins {
 		full.Queue("BEGIN")
 	}
+	full.QueuedQueries = append(full.QueuedQueries, pending.QueuedQueries...)
 	full.QueuedQueries = append(full.QueuedQueries, batch.QueuedQueries...)
 
 	return rawConn(ctx, tx.conn, func(conn *pgx.Conn) (err error) {
@@ -112,12 +132,19 @@ func (tx *Tx) SendBatch(ctx context.Context, batch *pgx.Batch, read func(pgx.Bat
 				return tx.err
 			}
 		}
+		for range pending.Len() {
+			if _, err := results.Exec(); err != nil {
+				tx.err = Error.Wrap(err)
+				return tx.err
+			}
+		}
 		return read(results)
 	})
 }
 
-// EnqueueExec queues a write, which is sent together with COMMIT. Queued writes run after every
-// other statement of the transaction, so only queue writes that no later statement depends on.
+// EnqueueExec queues a write, which is sent in front of the next statement of the transaction, or
+// with COMMIT, so the writes run in order without a round trip of their own. QueryContext and
+// QueryRowContext send it with a round trip of its own, so read with SendBatch or dx.Do after it.
 func (tx *Tx) EnqueueExec(statement string, args ...any) {
 	tx.pending.Queue(statement, args...)
 }
@@ -131,16 +158,13 @@ func (tx *Tx) commit(ctx context.Context) (err error) {
 		return nil
 	}
 
-	batch := tx.pending
-	tx.pending = pgx.Batch{}
+	var batch pgx.Batch
 	batch.Queue("COMMIT")
 
-	return tx.SendBatch(ctx, &batch, func(results pgx.BatchResults) (err error) {
-		var tag pgconn.CommandTag
-		for range batch.Len() {
-			if tag, err = results.Exec(); err != nil {
-				return Error.Wrap(err)
-			}
+	return tx.SendBatch(ctx, &batch, func(results pgx.BatchResults) error {
+		tag, err := results.Exec()
+		if err != nil {
+			return Error.Wrap(err)
 		}
 		// COMMIT rolls back a transaction that a statement failed.
 		if tag.String() == "ROLLBACK" {
@@ -205,7 +229,8 @@ func runTxOnce(ctx context.Context, db tagsql.DB, fn func(ctx context.Context, t
 	tx := &Tx{name: db.Name(), conn: conn}
 	err = fn(ctx, tx)
 	if tx.err != nil {
-		// Report only the failed BEGIN, since fn's error follows from it.
+		// Report only the failed BEGIN or writes, since fn's error follows from them, such as a
+		// canceled query that callers would otherwise see as canceled.
 		return errs.Combine(tx.err, tx.rollback(ctx))
 	}
 	if err != nil {
