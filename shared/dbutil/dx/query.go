@@ -53,10 +53,10 @@ type Query struct {
 
 // Do runs the non-empty queries against exec. Based on the driver name
 // reported by exec, Do picks the most efficient batching transport: pgx.Batch
-// on Postgres/CockroachDB, multi-statement `;`-joined queries on TiDB, and one
-// round trip per query on everything else. Both tagsql.DB and
-// tagsql.Tx advertise their driver via Name(), so dispatch works inside or
-// outside an open transaction.
+// on Postgres/CockroachDB and inside a pgxutil.Tx, multi-statement `;`-joined
+// queries on TiDB, and one round trip per query on everything else. Both
+// tagsql.DB and tagsql.Tx advertise their driver via Name(), so dispatch works
+// inside or outside an open transaction.
 //
 // If all Query entries are empty, Do returns nil without touching exec.
 func Do(ctx context.Context, exec tagsql.ExecQueryer, queries ...Query) (err error) {
@@ -70,6 +70,12 @@ func Do(ctx context.Context, exec tagsql.ExecQueryer, queries ...Query) (err err
 	}
 	if len(active) == 0 {
 		return nil
+	}
+
+	if b, ok := exec.(pgxBatcher); ok {
+		return b.SendBatch(ctx, pgxBatch(active), func(results pgx.BatchResults) error {
+			return readPgxBatch(results, active)
+		})
 	}
 
 	name := driverName(exec)
@@ -88,6 +94,12 @@ func Do(ctx context.Context, exec tagsql.ExecQueryer, queries ...Query) (err err
 	return doSequential(ctx, exec, active)
 }
 
+// pgxBatcher sends a pgx batch inside a transaction, such as a pgxutil.Tx, which sends BEGIN
+// with it if it opens the transaction.
+type pgxBatcher interface {
+	SendBatch(ctx context.Context, batch *pgx.Batch, read func(pgx.BatchResults) error) error
+}
+
 // driverName returns the underlying driver name when exec exposes one. Both
 // tagsql.DB and tagsql.Tx implement Name(); anything else returns the empty
 // string.
@@ -100,25 +112,32 @@ func driverName(exec tagsql.ExecQueryer) string {
 
 func doPgxBatch(ctx context.Context, db tagsql.DB, queries []Query) error {
 	return pgxutil.Conn(ctx, db, func(conn *pgx.Conn) (err error) {
-		var batch pgx.Batch
-		for _, q := range queries {
-			batch.Queue(q.Statement, q.Args...)
-		}
-
-		results := conn.SendBatch(ctx, &batch)
+		results := conn.SendBatch(ctx, pgxBatch(queries))
 		defer func() { err = errs.Combine(err, Error.Wrap(results.Close())) }()
 
-		for _, q := range queries {
-			rows, err := results.Query()
-			if err != nil {
-				return Error.Wrap(err)
-			}
-			if err := runPgxRows(q, rows); err != nil {
-				return err
-			}
-		}
-		return nil
+		return readPgxBatch(results, queries)
 	})
+}
+
+func pgxBatch(queries []Query) *pgx.Batch {
+	var batch pgx.Batch
+	for _, q := range queries {
+		batch.Queue(q.Statement, q.Args...)
+	}
+	return &batch
+}
+
+func readPgxBatch(results pgx.BatchResults, queries []Query) error {
+	for _, q := range queries {
+		rows, err := results.Query()
+		if err != nil {
+			return Error.Wrap(err)
+		}
+		if err := runPgxRows(q, rows); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func runPgxRows(q Query, rows pgx.Rows) error {

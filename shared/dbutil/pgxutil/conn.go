@@ -29,6 +29,11 @@ func Conn(ctx context.Context, db tagsql.DB, fn func(conn *pgx.Conn) error) (err
 	}
 	defer func() { err = errs.Combine(err, conn.Close()) }()
 
+	return rawConn(ctx, conn, fn)
+}
+
+// rawConn runs fn with the *pgx.Conn underlying conn.
+func rawConn(ctx context.Context, conn tagsql.Conn, fn func(conn *pgx.Conn) error) error {
 	return conn.Raw(ctx, func(driverConn interface{}) (err error) {
 		var pgxconn *pgx.Conn
 		switch conn := driverConn.(type) {
