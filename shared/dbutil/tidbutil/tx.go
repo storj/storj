@@ -641,7 +641,19 @@ func runTxOnce(ctx context.Context, db tagsql.DB, prelude string, fn func(ctx co
 	if err != nil {
 		return errs.Wrap(err)
 	}
-	defer func() { err = errs.Combine(err, conn.Close()) }()
+	defer func() {
+		if closeErr := conn.Close(); !errors.Is(closeErr, sql.ErrConnDone) {
+			err = errs.Combine(err, closeErr)
+		}
+	}()
+
+	// Drop the connection if rollback failed, since it's still in the transaction.
+	drop := false
+	defer func() {
+		if drop {
+			_ = conn.Raw(ctx, func(any) error { return driver.ErrBadConn })
+		}
+	}()
 
 	// The driver retries single statements on conflict only when no transaction
 	// is active, tracked by an inTransaction flag that BeginTx flips. Tx
@@ -662,20 +674,20 @@ func runTxOnce(ctx context.Context, db tagsql.DB, prelude string, fn func(ctx co
 	done := false
 	defer func() {
 		if !done {
-			_ = tx.rollback(ctx)
+			drop = tx.rollback(ctx) != nil
 		}
 	}()
 
 	if fnErr := fn(ctx, tx); fnErr != nil {
 		rbErr := tx.rollback(ctx)
-		done = true
+		done, drop = true, rbErr != nil
 		return errs.Combine(fnErr, rbErr)
 	}
 
 	commitErr := tx.commit(ctx)
 	if commitErr != nil {
 		rbErr := tx.rollback(ctx)
-		done = true
+		done, drop = true, rbErr != nil
 		return errs.Combine(commitErr, rbErr)
 	}
 	done = true

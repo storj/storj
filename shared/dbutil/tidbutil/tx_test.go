@@ -735,3 +735,49 @@ func TestWithTx_CommitWithResultsFailedCheck(t *testing.T) {
 type errFromTest string
 
 func (e errFromTest) Error() string { return string(e) }
+
+// TestWithTx_CanceledContext checks that a transaction whose context is canceled between statements
+// doesn't stay open on its connection, where the statements of the next user of the connection
+// would run inside it.
+func TestWithTx_CanceledContext(t *testing.T) {
+	connstr, _, _ := strings.Cut(dbtest.PickTiDB(t), "!!master=")
+
+	ctx := testcontext.New(t)
+
+	testDB, err := tidbutil.OpenUnique(ctx, connstr, "batchtx_canceled")
+	require.NoError(t, err)
+	defer ctx.Check(testDB.Close)
+	// One connection, so that the next transaction reuses the canceled one's.
+	testDB.DB.SetMaxOpenConns(1)
+
+	_, err = testDB.DB.ExecContext(ctx, `CREATE TABLE t (id INT PRIMARY KEY)`)
+	require.NoError(t, err)
+
+	canceled, cancel := context.WithCancel(ctx)
+	err = tidbutil.WithTx(canceled, testDB.DB, func(ctx context.Context, tx *tidbutil.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO t (id) VALUES (1)`); err != nil {
+			return err
+		}
+		cancel()
+		_, err := tx.ExecContext(ctx, `INSERT INTO t (id) VALUES (2)`)
+		return err
+	})
+	require.ErrorIs(t, err, context.Canceled)
+
+	require.NoError(t, tidbutil.WithTx(ctx, testDB.DB, func(ctx context.Context, tx *tidbutil.Tx) error {
+		tx.EnqueueExec(`INSERT INTO t (id) VALUES (3)`)
+		return nil
+	}))
+
+	var ids []int
+	rows, err := testDB.DB.QueryContext(ctx, `SELECT id FROM t ORDER BY id`)
+	require.NoError(t, err)
+	for rows.Next() {
+		var id int
+		require.NoError(t, rows.Scan(&id))
+		ids = append(ids, id)
+	}
+	require.NoError(t, rows.Err())
+	require.NoError(t, rows.Close())
+	require.Equal(t, []int{3}, ids)
+}
