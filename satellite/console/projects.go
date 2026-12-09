@@ -245,6 +245,9 @@ type UpsertProjectInfo struct {
 	CreatedAt        time.Time                 `json:"createdAt"`
 	ManagePassphrase bool                      `json:"managePassphrase"`
 	Placement        storj.PlacementConstraint `json:"placement"`
+	// PathEncryption applies only to satellite-managed encryption projects and can be chosen
+	// only when ManagePassphrase is set. It can't be changed after the project is created.
+	PathEncryption *bool `json:"pathEncryption"`
 }
 
 // UpdateLimitsInfo holds data needed to update project limits.
