@@ -41,6 +41,7 @@ Creates new Project with given info
 	createdAt: string // Date timestamp formatted as `2006-01-02T15:00:00Z`
 	managePassphrase: boolean
 	placement: number
+	pathEncryption: boolean
 }
 
 ```
@@ -106,6 +107,7 @@ Updates project with given info
 	createdAt: string // Date timestamp formatted as `2006-01-02T15:00:00Z`
 	managePassphrase: boolean
 	placement: number
+	pathEncryption: boolean
 }
 
 ```

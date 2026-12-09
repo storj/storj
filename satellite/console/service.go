@@ -4767,11 +4767,18 @@ func (s *Service) CreateProject(ctx context.Context, projectInfo UpsertProjectIn
 			}
 			newProject.PassphraseEnc = encPassphrase
 			newProject.PassphraseEncKeyID = &keyID
-			newProject.PathEncryption = &s.config.ManagedEncryption.PathEncryptionEnabled
+
+			pathEncryption := s.config.ManagedEncryption.PathEncryptionEnabled
+			if projectInfo.PathEncryption != nil {
+				pathEncryption = *projectInfo.PathEncryption
+			}
+			newProject.PathEncryption = &pathEncryption
 
 			satManagedPassphrase = true
 		} else if projectInfo.ManagePassphrase {
 			return ErrSatelliteManagedEncryption
+		} else if projectInfo.PathEncryption != nil {
+			return ErrValidation.New("path encryption can only be chosen for a project with satellite-managed encryption")
 		}
 
 		// Lock the user row, so parallel project creations for the same user
