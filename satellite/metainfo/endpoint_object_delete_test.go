@@ -5,6 +5,7 @@ package metainfo_test
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"storj.io/common/macaroon"
 	"storj.io/common/memory"
 	"storj.io/common/pb"
+	"storj.io/common/rpc/rpcpeer"
 	"storj.io/common/rpc/rpcstatus"
 	"storj.io/common/rpc/rpctest"
 	"storj.io/common/storj"
@@ -2458,6 +2460,289 @@ func TestEndpoint_DeletePendingObject_StreamIDMismatch(t *testing.T) {
 			require.True(t, hasPending(t, bucket1, "obj3"))
 			require.NoError(t, abort(apiKey, bucket1, "obj3", streamID))
 			require.False(t, hasPending(t, bucket1, "obj3"))
+		})
+	})
+}
+
+func TestEndpoint_NullVersion(t *testing.T) {
+	testplanet.Run(t, testplanet.Config{
+		SatelliteCount: 1, UplinkCount: 1,
+		Reconfigure: testplanet.Reconfigure{
+			Satellite: func(log *zap.Logger, index int, config *satellite.Config) {
+				config.Metainfo.DeleteObjectsEnabled = true
+			},
+		},
+	}, func(t *testing.T, ctx *testcontext.Context, planet *testplanet.Planet) {
+		sat := planet.Satellites[0]
+		up := planet.Uplinks[0]
+		endpoint := sat.Metainfo.Endpoint
+
+		header := &pb.RequestHeader{ApiKey: up.APIKey[sat.ID()].SerializeRaw()}
+
+		peerctx := rpcpeer.NewContext(ctx, &rpcpeer.Peer{
+			State: tls.ConnectionState{PeerCertificates: up.Identity.Chain()},
+		})
+
+		createBucket := func(t *testing.T) string {
+			bucketName := testrand.BucketName()
+			require.NoError(t, up.TestingCreateBucket(ctx, sat, bucketName))
+			return bucketName
+		}
+
+		setBucketVersioning := func(t *testing.T, bucketName string, enabled bool) {
+			_, err := endpoint.SetBucketVersioning(ctx, &pb.SetBucketVersioningRequest{
+				Header:     header,
+				Name:       []byte(bucketName),
+				Versioning: enabled,
+			})
+			require.NoError(t, err)
+		}
+
+		commitObject := func(t *testing.T, bucketName string, objectKey []byte) []byte {
+			beginResp, err := endpoint.BeginObject(ctx, &pb.BeginObjectRequest{
+				Header:             header,
+				Bucket:             []byte(bucketName),
+				EncryptedObjectKey: objectKey,
+				EncryptionParameters: &pb.EncryptionParameters{
+					CipherSuite: pb.CipherSuite_ENC_AESGCM,
+					BlockSize:   256,
+				},
+			})
+			require.NoError(t, err)
+
+			commitResp, err := endpoint.CommitObject(ctx, &pb.CommitObjectRequest{
+				Header:   header,
+				StreamId: beginResp.StreamId,
+			})
+			require.NoError(t, err)
+
+			return commitResp.Object.ObjectVersion
+		}
+
+		t.Run("read the null version below a newer version", func(t *testing.T) {
+			bucketName := createBucket(t)
+			objectKey := []byte(testrand.Path())
+
+			nullVersion := commitObject(t, bucketName, objectKey)
+
+			setBucketVersioning(t, bucketName, true)
+			newerVersion := commitObject(t, bucketName, objectKey)
+			require.NotEqual(t, nullVersion, newerVersion)
+
+			resp, err := endpoint.GetObject(ctx, &pb.GetObjectRequest{
+				Header:             header,
+				Bucket:             []byte(bucketName),
+				EncryptedObjectKey: objectKey,
+				NullVersion:        true,
+			})
+			require.NoError(t, err)
+			require.Equal(t, nullVersion, resp.Object.ObjectVersion)
+			require.Equal(t, pb.Object_COMMITTED_UNVERSIONED, resp.Object.Status)
+
+			downloadResp, err := endpoint.DownloadObject(peerctx, &pb.DownloadObjectRequest{
+				Header:             header,
+				Bucket:             []byte(bucketName),
+				EncryptedObjectKey: objectKey,
+				NullVersion:        true,
+			})
+			require.NoError(t, err)
+			require.Equal(t, nullVersion, downloadResp.Object.ObjectVersion)
+		})
+
+		t.Run("null version missing", func(t *testing.T) {
+			bucketName := createBucket(t)
+			objectKey := []byte(testrand.Path())
+
+			setBucketVersioning(t, bucketName, true)
+			commitObject(t, bucketName, objectKey)
+
+			_, err := endpoint.GetObject(ctx, &pb.GetObjectRequest{
+				Header:             header,
+				Bucket:             []byte(bucketName),
+				EncryptedObjectKey: objectKey,
+				NullVersion:        true,
+			})
+			require.True(t, errs2.IsRPC(err, rpcstatus.NotFound))
+		})
+
+		t.Run("delete the null version", func(t *testing.T) {
+			bucketName := createBucket(t)
+			objectKey := []byte(testrand.Path())
+
+			nullVersion := commitObject(t, bucketName, objectKey)
+
+			setBucketVersioning(t, bucketName, true)
+			newerVersion := commitObject(t, bucketName, objectKey)
+
+			resp, err := endpoint.BeginDeleteObject(ctx, &pb.BeginDeleteObjectRequest{
+				Header:             header,
+				Bucket:             []byte(bucketName),
+				EncryptedObjectKey: objectKey,
+				NullVersion:        true,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, resp.Object)
+			require.Equal(t, nullVersion, resp.Object.ObjectVersion)
+
+			_, err = endpoint.GetObject(ctx, &pb.GetObjectRequest{
+				Header:             header,
+				Bucket:             []byte(bucketName),
+				EncryptedObjectKey: objectKey,
+				NullVersion:        true,
+			})
+			require.True(t, errs2.IsRPC(err, rpcstatus.NotFound))
+
+			// The newer version is untouched.
+			resp2, err := endpoint.GetObject(ctx, &pb.GetObjectRequest{
+				Header:             header,
+				Bucket:             []byte(bucketName),
+				EncryptedObjectKey: objectKey,
+				ObjectVersion:      newerVersion,
+			})
+			require.NoError(t, err)
+			require.Equal(t, newerVersion, resp2.Object.ObjectVersion)
+
+			// Deleting the missing null version is a no-op.
+			resp, err = endpoint.BeginDeleteObject(ctx, &pb.BeginDeleteObjectRequest{
+				Header:             header,
+				Bucket:             []byte(bucketName),
+				EncryptedObjectKey: objectKey,
+				NullVersion:        true,
+			})
+			require.NoError(t, err)
+			require.Nil(t, resp.Object)
+		})
+
+		t.Run("batch delete null versions", func(t *testing.T) {
+			bucketName := createBucket(t)
+
+			objectKey1, objectKey2 := []byte(testrand.Path()), []byte(testrand.Path())
+			nullVersion1 := commitObject(t, bucketName, objectKey1)
+			nullVersion2 := commitObject(t, bucketName, objectKey2)
+
+			setBucketVersioning(t, bucketName, true)
+			newerVersion1 := commitObject(t, bucketName, objectKey1)
+			newerVersion2 := commitObject(t, bucketName, objectKey2)
+
+			missingKey := []byte(testrand.Path())
+
+			resp, err := endpoint.DeleteObjects(ctx, &pb.DeleteObjectsRequest{
+				Header: header,
+				Bucket: []byte(bucketName),
+				Items: []*pb.DeleteObjectsRequestItem{
+					{EncryptedObjectKey: objectKey1, NullVersion: true},
+					{EncryptedObjectKey: objectKey2, NullVersion: true},
+					{EncryptedObjectKey: missingKey, NullVersion: true},
+				},
+			})
+			require.NoError(t, err)
+
+			require.ElementsMatch(t, []*pb.DeleteObjectsResponseItem{
+				{
+					EncryptedObjectKey:   objectKey1,
+					RequestedNullVersion: true,
+					Removed: &pb.DeleteObjectsResponseItemInfo{
+						ObjectVersion: nullVersion1,
+						Status:        pb.Object_COMMITTED_UNVERSIONED,
+					},
+					Status: pb.DeleteObjectsResponseItem_OK,
+				},
+				{
+					EncryptedObjectKey:   objectKey2,
+					RequestedNullVersion: true,
+					Removed: &pb.DeleteObjectsResponseItemInfo{
+						ObjectVersion: nullVersion2,
+						Status:        pb.Object_COMMITTED_UNVERSIONED,
+					},
+					Status: pb.DeleteObjectsResponseItem_OK,
+				},
+				{
+					EncryptedObjectKey:   missingKey,
+					RequestedNullVersion: true,
+					Status:               pb.DeleteObjectsResponseItem_NOT_FOUND,
+				},
+			}, resp.Items)
+
+			for _, item := range []struct {
+				key     []byte
+				version []byte
+			}{
+				{objectKey1, newerVersion1},
+				{objectKey2, newerVersion2},
+			} {
+				resp, err := endpoint.GetObject(ctx, &pb.GetObjectRequest{
+					Header:             header,
+					Bucket:             []byte(bucketName),
+					EncryptedObjectKey: item.key,
+					ObjectVersion:      item.version,
+				})
+				require.NoError(t, err)
+				require.Equal(t, item.version, resp.Object.ObjectVersion)
+			}
+		})
+
+		t.Run("null version and object version", func(t *testing.T) {
+			bucketName := createBucket(t)
+			objectKey := []byte(testrand.Path())
+			version := commitObject(t, bucketName, objectKey)
+
+			_, err := endpoint.GetObject(ctx, &pb.GetObjectRequest{
+				Header:             header,
+				Bucket:             []byte(bucketName),
+				EncryptedObjectKey: objectKey,
+				ObjectVersion:      version,
+				NullVersion:        true,
+			})
+			require.True(t, errs2.IsRPC(err, rpcstatus.InvalidArgument))
+
+			_, err = endpoint.DownloadObject(peerctx, &pb.DownloadObjectRequest{
+				Header:             header,
+				Bucket:             []byte(bucketName),
+				EncryptedObjectKey: objectKey,
+				ObjectVersion:      version,
+				NullVersion:        true,
+			})
+			require.True(t, errs2.IsRPC(err, rpcstatus.InvalidArgument))
+
+			_, err = endpoint.BeginDeleteObject(ctx, &pb.BeginDeleteObjectRequest{
+				Header:             header,
+				Bucket:             []byte(bucketName),
+				EncryptedObjectKey: objectKey,
+				ObjectVersion:      version,
+				NullVersion:        true,
+			})
+			require.True(t, errs2.IsRPC(err, rpcstatus.InvalidArgument))
+
+			_, err = endpoint.DeleteObjects(ctx, &pb.DeleteObjectsRequest{
+				Header: header,
+				Bucket: []byte(bucketName),
+				Items: []*pb.DeleteObjectsRequestItem{{
+					EncryptedObjectKey: objectKey,
+					ObjectVersion:      version,
+					NullVersion:        true,
+				}},
+			})
+			require.True(t, errs2.IsRPC(err, rpcstatus.InvalidArgument))
+
+			_, err = endpoint.BeginDeleteObject(ctx, &pb.BeginDeleteObjectRequest{
+				Header:             header,
+				Bucket:             []byte(bucketName),
+				EncryptedObjectKey: objectKey,
+				IfMatch:            []string{"*"},
+				NullVersion:        true,
+			})
+			require.True(t, errs2.IsRPC(err, rpcstatus.InvalidArgument))
+
+			_, err = endpoint.DeleteObjects(ctx, &pb.DeleteObjectsRequest{
+				Header: header,
+				Bucket: []byte(bucketName),
+				Items: []*pb.DeleteObjectsRequestItem{{
+					EncryptedObjectKey: objectKey,
+					IfMatch:            []string{"*"},
+					NullVersion:        true,
+				}},
+			})
+			require.True(t, errs2.IsRPC(err, rpcstatus.InvalidArgument))
 		})
 	})
 }

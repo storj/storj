@@ -621,6 +621,10 @@ func validateRetention(pbRetention *pb.Retention) error {
 type bucketRequest interface{ GetBucket() []byte }
 type newBucketRequest interface{ GetNewBucket() []byte }
 type objectVersionRequest interface{ GetObjectVersion() []byte }
+type nullVersionRequest interface {
+	GetNullVersion() bool
+	GetObjectVersion() []byte
+}
 type retentionRequest interface{ GetRetention() *pb.Retention }
 
 // validateRequestSimple performs trivial validation of request fields.
@@ -630,6 +634,8 @@ type retentionRequest interface{ GetRetention() *pb.Retention }
 // - The value returned by Bucket() or NewBucket() has an incorrect length.
 //
 // - The value returned by ObjectVersion() has an incorrect length.
+//
+// - NullVersion and ObjectVersion are both set.
 //
 // - The value returned by Retention() does not represent a valid retention configuration.
 func validateRequestSimple(req any) (err error) {
@@ -646,6 +652,11 @@ func validateRequestSimple(req any) (err error) {
 	if req, ok := req.(objectVersionRequest); ok {
 		if err := validateObjectVersion(req.GetObjectVersion()); err != nil {
 			return rpcstatus.Error(rpcstatus.InvalidArgument, err.Error())
+		}
+	}
+	if req, ok := req.(nullVersionRequest); ok && req.GetNullVersion() {
+		if len(req.GetObjectVersion()) > 0 {
+			return rpcstatus.Error(rpcstatus.InvalidArgument, "null_version cannot be combined with object_version")
 		}
 	}
 	if req, ok := req.(retentionRequest); ok {
@@ -1139,6 +1150,10 @@ func (endpoint *Endpoint) validateDeleteObjectsRequestSimple(req *pb.DeleteObjec
 			if invalid {
 				return rpcstatus.Error(rpcstatus.ObjectVersionInvalid, "A provided object version is invalid")
 			}
+		}
+
+		if item.NullVersion && len(item.ObjectVersion) > 0 {
+			return rpcstatus.Error(rpcstatus.InvalidArgument, "null_version cannot be combined with object_version")
 		}
 	}
 

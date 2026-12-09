@@ -930,7 +930,11 @@ func (endpoint *Endpoint) GetObject(ctx context.Context, req *pb.ObjectGetReques
 	}
 
 	var mbObject metabase.Object
-	if len(req.ObjectVersion) == 0 {
+	if req.NullVersion {
+		mbObject, err = endpoint.metabase.GetObjectNullVersion(ctx, metabase.GetObjectNullVersion{
+			ObjectLocation: objectLocation,
+		})
+	} else if len(req.ObjectVersion) == 0 {
 		mbObject, err = endpoint.metabase.GetObjectLastCommitted(ctx, metabase.GetObjectLastCommitted{
 			ObjectLocation:      objectLocation,
 			IncludeDeleteMarker: req.IncludeDeleteMarker,
@@ -1100,7 +1104,15 @@ func (endpoint *Endpoint) DownloadObject(ctx context.Context, req *pb.ObjectDown
 	}
 
 	var object metabase.Object
-	if len(req.ObjectVersion) == 0 {
+	if req.NullVersion {
+		object, err = endpoint.metabase.GetObjectNullVersion(ctx, metabase.GetObjectNullVersion{
+			ObjectLocation: metabase.ObjectLocation{
+				ProjectID:  keyInfo.ProjectID,
+				BucketName: metabase.BucketName(req.Bucket),
+				ObjectKey:  metabase.ObjectKey(req.EncryptedObjectKey),
+			},
+		})
+	} else if len(req.ObjectVersion) == 0 {
 		object, err = endpoint.metabase.GetObjectLastCommitted(ctx, metabase.GetObjectLastCommitted{
 			ObjectLocation: metabase.ObjectLocation{
 				ProjectID:  keyInfo.ProjectID,
