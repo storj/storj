@@ -6,8 +6,10 @@ package piecestore
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"os"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -113,6 +115,38 @@ func TestWithTimeoutUnblocksStuckSend(t *testing.T) {
 		t.Fatal("withTimeout did not unblock the stuck send")
 	}
 }
+
+// TestWithTimeoutKeepsTransportWhenStreamFinishes checks that withTimeout doesn't close the
+// transport when the stream's context is done because the stream is finishing, which drpc does
+// before cancel reports the stream finished.
+func TestWithTimeoutKeepsTransportWhenStreamFinishes(t *testing.T) {
+	ctx := testcontext.New(t)
+
+	var tr closeTracker
+	streamCtx, finish := context.WithCancel(drpcctx.WithTransport(ctx, &tr))
+	defer finish()
+
+	canceled := make(chan struct{})
+	cancelStream := func(error) bool {
+		close(canceled)
+		return false
+	}
+
+	_, err := withTimeout(streamCtx, time.Hour, cancelStream, func(context.Context) (any, error) {
+		finish()
+		<-canceled
+		return nil, nil
+	})
+	require.NoError(t, err)
+	require.False(t, tr.closed.Load())
+}
+
+// closeTracker is a transport that records whether it was closed.
+type closeTracker struct{ closed atomic.Bool }
+
+func (*closeTracker) Read([]byte) (int, error)    { return 0, io.EOF }
+func (*closeTracker) Write(p []byte) (int, error) { return len(p), nil }
+func (tracker *closeTracker) Close() error        { tracker.closed.Store(true); return nil }
 
 func TestIsClientDisconnectError(t *testing.T) {
 	managerClosed := errs.Class("manager closed")

@@ -1334,12 +1334,15 @@ func getCanceler(stream drpc.Stream) (func(error) bool, bool) {
 	}
 }
 
+// errStreamOperationTimeout is the cause of a withTimeout context whose timeout passed.
+var errStreamOperationTimeout = errs.New("stream operation timed out")
+
 // withTimeout runs fn and calls cancel in its own goroutine after the timeout has passed or the
-// parent context is canceled. If the stream can't be finished by cancel (e.g. a write is blocked
-// on a peer that stopped reading), the transport is closed to unblock it. It only ever returns
-// the error from fn.
+// parent context is canceled. If the timeout passed and the stream can't be finished by cancel
+// (e.g. a write is blocked on a peer that stopped reading), the transport is closed to unblock
+// it. It only ever returns the error from fn.
 func withTimeout[T any](ctx context.Context, timeout time.Duration, cancel func(error) bool, fn func(context.Context) (T, error)) (T, error) {
-	ctx, cleanup := context.WithTimeout(ctx, timeout)
+	ctx, cleanup := context.WithTimeoutCause(ctx, timeout, errStreamOperationTimeout)
 	defer cleanup()
 
 	var once sync.Once
@@ -1348,7 +1351,9 @@ func withTimeout[T any](ctx context.Context, timeout time.Duration, cancel func(
 	go func() {
 		<-ctx.Done()
 		once.Do(func() {
-			if !cancel(ctx.Err()) {
+			// Close the transport only on the timeout, since a stream's context is also done as the
+			// stream finishes, before cancel reports it finished.
+			if !cancel(ctx.Err()) && errors.Is(context.Cause(ctx), errStreamOperationTimeout) {
 				if tr, ok := drpcctx.Transport(ctx); ok {
 					_ = tr.Close()
 				}
