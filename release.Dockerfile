@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7-labs
 
-ARG GO_VERSION="1.27.4"
+ARG GO_VERSION="1.27.5"
 
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION} AS build-tools
 
