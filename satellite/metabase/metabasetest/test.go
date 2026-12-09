@@ -251,6 +251,23 @@ func (step GetObjectExactVersion) Check(ctx *testcontext.Context, t testing.TB, 
 	require.Zero(t, diff)
 }
 
+// GetObjectNullVersion is for testing metabase.GetObjectNullVersion.
+type GetObjectNullVersion struct {
+	Opts     metabase.GetObjectNullVersion
+	Result   metabase.Object
+	ErrClass *errs.Class
+	ErrText  string
+}
+
+// Check runs the test.
+func (step GetObjectNullVersion) Check(ctx *testcontext.Context, t testing.TB, db *metabase.DB) {
+	result, err := db.GetObjectNullVersion(ctx, step.Opts)
+	checkError(t, err, step.ErrClass, step.ErrText)
+
+	diff := cmp.Diff(step.Result, result, DefaultTimeDiff())
+	require.Zero(t, diff)
+}
+
 // GetObjectLastCommitted is for testing metabase.GetObjectLastCommitted.
 type GetObjectLastCommitted struct {
 	Opts     metabase.GetObjectLastCommitted

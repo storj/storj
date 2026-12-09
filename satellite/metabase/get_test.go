@@ -328,6 +328,158 @@ func TestGetObjectExactVersion(t *testing.T) {
 	})
 }
 
+func TestGetObjectNullVersion(t *testing.T) {
+	metabasetest.Run(t, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
+		obj := metabasetest.RandObjectStream()
+
+		location := obj.Location()
+
+		for _, test := range metabasetest.InvalidObjectLocations(location) {
+			test := test
+			t.Run(test.Name, func(t *testing.T) {
+				defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+				metabasetest.GetObjectNullVersion{
+					Opts: metabase.GetObjectNullVersion{
+						ObjectLocation: test.ObjectLocation,
+					},
+					ErrClass: test.ErrClass,
+					ErrText:  test.ErrText,
+				}.Check(ctx, t, db)
+
+				metabasetest.Verify{}.Check(ctx, t, db)
+			})
+		}
+
+		t.Run("Object missing", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			metabasetest.GetObjectNullVersion{
+				Opts: metabase.GetObjectNullVersion{
+					ObjectLocation: location,
+				},
+				ErrClass: &metabase.ErrObjectNotFound,
+				ErrText:  "metabase: sql: no rows in result set",
+			}.Check(ctx, t, db)
+
+			metabasetest.Verify{}.Check(ctx, t, db)
+		})
+
+		t.Run("Unversioned object", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			object := metabasetest.CreateObject(ctx, t, db, obj, 0)
+
+			metabasetest.GetObjectNullVersion{
+				Opts: metabase.GetObjectNullVersion{
+					ObjectLocation: location,
+				},
+				Result: object,
+			}.Check(ctx, t, db)
+		})
+
+		t.Run("Versioned object only", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			metabasetest.CreateTestObject{
+				CommitObject: &metabase.CommitObject{
+					ObjectStream: obj,
+					Versioned:    true,
+				},
+			}.Run(ctx, t, db, obj, 0)
+
+			metabasetest.GetObjectNullVersion{
+				Opts: metabase.GetObjectNullVersion{
+					ObjectLocation: location,
+				},
+				ErrClass: &metabase.ErrObjectNotFound,
+				ErrText:  "metabase: sql: no rows in result set",
+			}.Check(ctx, t, db)
+		})
+
+		t.Run("Pending object only", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			metabasetest.BeginObjectExactVersion{
+				Opts: metabase.BeginObjectExactVersion{
+					ObjectStream: obj,
+					Encryption:   metabasetest.DefaultEncryption,
+				},
+			}.Check(ctx, t, db)
+
+			metabasetest.GetObjectNullVersion{
+				Opts: metabase.GetObjectNullVersion{
+					ObjectLocation: location,
+				},
+				ErrClass: &metabase.ErrObjectNotFound,
+				ErrText:  "metabase: sql: no rows in result set",
+			}.Check(ctx, t, db)
+		})
+
+		t.Run("Null version below a newer version", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			unversioned, _ := metabasetest.CreateTestObject{
+				CommitObject: &metabase.CommitObject{
+					ObjectStream: obj,
+				},
+			}.Run(ctx, t, db, obj, 0)
+
+			versionedLocation := obj
+			versionedLocation.Version++
+			versionedLocation.StreamID = testrand.UUID()
+			metabasetest.CreateTestObject{
+				CommitObject: &metabase.CommitObject{
+					ObjectStream: versionedLocation,
+					Versioned:    true,
+				},
+			}.Run(ctx, t, db, versionedLocation, 0)
+
+			metabasetest.GetObjectNullVersion{
+				Opts: metabase.GetObjectNullVersion{
+					ObjectLocation: location,
+				},
+				Result: unversioned,
+			}.Check(ctx, t, db)
+		})
+
+		t.Run("Unversioned delete marker", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			metabasetest.CreateObject(ctx, t, db, obj, 0)
+
+			result, err := db.DeleteObjectLastCommitted(ctx, metabase.DeleteObjectLastCommitted{
+				ObjectLocation: location,
+				Suspended:      true,
+			})
+			require.NoError(t, err)
+
+			marker := result.Markers[0]
+
+			metabasetest.GetObjectNullVersion{
+				Opts: metabase.GetObjectNullVersion{
+					ObjectLocation: location,
+				},
+				Result: marker,
+			}.Check(ctx, t, db)
+		})
+
+		t.Run("Expired object", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			expiresAt := time.Now().Add(-2 * time.Hour)
+			metabasetest.CreateExpiredObject(ctx, t, db, obj, 0, expiresAt)
+
+			metabasetest.GetObjectNullVersion{
+				Opts: metabase.GetObjectNullVersion{
+					ObjectLocation: location,
+				},
+				ErrClass: &metabase.ErrObjectNotFound,
+				ErrText:  "metabase: sql: no rows in result set",
+			}.Check(ctx, t, db)
+		})
+	})
+}
+
 func TestGetObjectLastCommitted(t *testing.T) {
 	metabasetest.Run(t, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
 		obj := metabasetest.RandObjectStream()

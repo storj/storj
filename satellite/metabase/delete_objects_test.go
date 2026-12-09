@@ -484,6 +484,171 @@ func TestDeleteObjects(t *testing.T) {
 			}.Run(t)
 		})
 
+		t.Run("Null version", func(t *testing.T) {
+			t.Run("Unversioned bucket", func(t *testing.T) {
+				defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+				obj, _ := createObject(t, randObjectStream(), false)
+
+				metabasetest.DeleteObjects{
+					Opts: metabase.DeleteObjects{
+						ProjectID:  projectID,
+						BucketName: bucketName,
+						Items: []metabase.DeleteObjectsItem{
+							{
+								ObjectKey:   obj.ObjectKey,
+								NullVersion: true,
+							},
+						},
+					},
+					Result: metabase.DeleteObjectsResult{
+						Items: []metabase.DeleteObjectsResultItem{
+							{
+								ObjectKey:            obj.ObjectKey,
+								RequestedNullVersion: true,
+								Removed: &metabase.DeleteObjectsInfo{
+									StreamVersionID:    obj.StreamVersionID(),
+									Status:             metabase.CommittedUnversioned,
+									CreatedAt:          obj.CreatedAt,
+									TotalEncryptedSize: obj.TotalEncryptedSize,
+								},
+								Status: storj.DeleteObjectsStatusOK,
+							},
+						},
+						DeletedSegmentCount: int64(obj.SegmentCount),
+					},
+				}.Check(ctx, t, db)
+
+				metabasetest.Verify{}.Check(ctx, t, db)
+			})
+
+			t.Run("Below a newer version", func(t *testing.T) {
+				defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+				objStream := randObjectStream()
+				nullObj, _ := createObject(t, objStream, false)
+
+				newerStream := objStream
+				newerStream.Version++
+				newerStream.StreamID = testrand.UUID()
+				newerObj, newerSegments := createObject(t, newerStream, true)
+
+				metabasetest.DeleteObjects{
+					Opts: metabase.DeleteObjects{
+						ProjectID:  projectID,
+						BucketName: bucketName,
+						Versioned:  true,
+						Items: []metabase.DeleteObjectsItem{
+							{
+								ObjectKey:   nullObj.ObjectKey,
+								NullVersion: true,
+							},
+						},
+					},
+					Result: metabase.DeleteObjectsResult{
+						Items: []metabase.DeleteObjectsResultItem{
+							{
+								ObjectKey:            nullObj.ObjectKey,
+								RequestedNullVersion: true,
+								Removed: &metabase.DeleteObjectsInfo{
+									StreamVersionID:    nullObj.StreamVersionID(),
+									Status:             metabase.CommittedUnversioned,
+									CreatedAt:          nullObj.CreatedAt,
+									TotalEncryptedSize: nullObj.TotalEncryptedSize,
+								},
+								Status: storj.DeleteObjectsStatusOK,
+							},
+						},
+						DeletedSegmentCount: int64(nullObj.SegmentCount),
+					},
+				}.Check(ctx, t, db)
+
+				metabasetest.Verify{
+					Objects:  metabasetest.ObjectsToRaw(newerObj),
+					Segments: metabasetest.SegmentsToRaw(newerSegments),
+				}.Check(ctx, t, db)
+			})
+
+			t.Run("Missing", func(t *testing.T) {
+				defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+				obj, segments := createObject(t, randObjectStream(), true)
+
+				metabasetest.DeleteObjects{
+					Opts: metabase.DeleteObjects{
+						ProjectID:  projectID,
+						BucketName: bucketName,
+						Versioned:  true,
+						Items: []metabase.DeleteObjectsItem{
+							{
+								ObjectKey:   obj.ObjectKey,
+								NullVersion: true,
+							},
+						},
+					},
+					Result: metabase.DeleteObjectsResult{
+						Items: []metabase.DeleteObjectsResultItem{
+							{
+								ObjectKey:            obj.ObjectKey,
+								RequestedNullVersion: true,
+								Status:               storj.DeleteObjectsStatusNotFound,
+							},
+						},
+					},
+				}.Check(ctx, t, db)
+
+				metabasetest.Verify{
+					Objects:  metabasetest.ObjectsToRaw(obj),
+					Segments: metabasetest.SegmentsToRaw(segments),
+				}.Check(ctx, t, db)
+			})
+
+			t.Run("Delete marker", func(t *testing.T) {
+				defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+				obj, _ := createObject(t, randObjectStream(), false)
+
+				result, err := db.DeleteObjectLastCommitted(ctx, metabase.DeleteObjectLastCommitted{
+					ObjectLocation: obj.Location(),
+					Suspended:      true,
+				})
+				require.NoError(t, err)
+				marker := result.Markers[0]
+				marker.CreatedAt = marker.CreatedAt.Truncate(time.Microsecond)
+
+				metabasetest.DeleteObjects{
+					Opts: metabase.DeleteObjects{
+						ProjectID:  projectID,
+						BucketName: bucketName,
+						Suspended:  true,
+						Items: []metabase.DeleteObjectsItem{
+							{
+								ObjectKey:   marker.ObjectKey,
+								NullVersion: true,
+							},
+						},
+					},
+					Result: metabase.DeleteObjectsResult{
+						Items: []metabase.DeleteObjectsResultItem{
+							{
+								ObjectKey:            marker.ObjectKey,
+								RequestedNullVersion: true,
+								Removed: &metabase.DeleteObjectsInfo{
+									StreamVersionID:    marker.StreamVersionID(),
+									Status:             metabase.DeleteMarkerUnversioned,
+									CreatedAt:          marker.CreatedAt,
+									TotalEncryptedSize: marker.TotalEncryptedSize,
+								},
+								Status: storj.DeleteObjectsStatusOK,
+							},
+						},
+					},
+				}.Check(ctx, t, db)
+
+				metabasetest.Verify{}.Check(ctx, t, db)
+			})
+		})
+
 		runVersionedTests := func(t *testing.T, objectLockEnabled bool) {
 			t.Run("Basic", func(t *testing.T) {
 				defer metabasetest.DeleteAll{}.Check(ctx, t, db)
@@ -1697,6 +1862,19 @@ func TestDeleteObjects(t *testing.T) {
 						}},
 					},
 					errMsg: "Items[0].StreamVersionID invalid: version is 0",
+				},
+				{
+					name: "Null version and stream version ID",
+					opts: metabase.DeleteObjects{
+						ProjectID:  projectID,
+						BucketName: bucketName,
+						Items: []metabase.DeleteObjectsItem{{
+							ObjectKey:       validItem.ObjectKey,
+							NullVersion:     true,
+							StreamVersionID: validItem.StreamVersionID,
+						}},
+					},
+					errMsg: "Items[0] specifies both NullVersion and StreamVersionID",
 				},
 			} {
 				t.Run(tt.name, func(t *testing.T) {

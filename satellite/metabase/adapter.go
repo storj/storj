@@ -32,6 +32,7 @@ type Shard interface {
 
 	GetObjectLastCommitted(ctx context.Context, opts GetObjectLastCommitted) (object Object, err error)
 	GetObjectExactVersion(ctx context.Context, opts GetObjectExactVersion) (object Object, err error)
+	GetObjectNullVersion(ctx context.Context, opts GetObjectNullVersion) (object Object, err error)
 	GetObjectExactVersionRetention(ctx context.Context, opts GetObjectExactVersionRetention) (retention Retention, err error)
 	GetObjectLastCommittedRetention(ctx context.Context, opts GetObjectLastCommittedRetention) (retention Retention, err error)
 	GetObjectExactVersionLegalHold(ctx context.Context, opts GetObjectExactVersionLegalHold) (enabled bool, err error)
