@@ -5,16 +5,20 @@ package metabase_test
 
 import (
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
 
+	"storj.io/common/cfgstruct"
 	"storj.io/common/storj"
 	"storj.io/common/testcontext"
 	"storj.io/common/testrand"
 	"storj.io/storj/satellite/metabase"
 	"storj.io/storj/satellite/metabase/metabasetest"
+	"storj.io/storj/satellite/metainfo"
 )
 
 func TestBeginCopyObject(t *testing.T) {
@@ -1937,6 +1941,113 @@ func TestFinishCopyObject_Encoding(t *testing.T) {
 			require.NoError(t, err)
 
 			return copyObj.ObjectStream
+		})
+	})
+}
+
+// TestFinishCopyObjectSourceChanged checks that a copy whose source changes between reading the
+// object and its segments reports the change, while missing segments of an unchanged source are
+// still an internal error.
+func TestFinishCopyObjectSourceChanged(t *testing.T) {
+	var config metainfo.Config
+	cfgstruct.Bind(pflag.NewFlagSet("", pflag.PanicOnError), &config, cfgstruct.UseTestDefaults())
+
+	// The runs on each database share the config, so a change is keyed by the source it's for.
+	var changes sync.Map
+	metabasetest.RunWithConfig(t, metabase.Config{
+		ApplicationName:          "satellite-metabase-test",
+		MinPartSize:              config.MinPartSize,
+		MaxNumberOfParts:         config.MaxNumberOfParts,
+		TestingUniqueUnversioned: true,
+		TestingBeforeCopySegments: func(source metabase.ObjectStream) {
+			if change, ok := changes.LoadAndDelete(source.StreamID); ok {
+				change.(func())()
+			}
+		},
+	}, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
+		copyOf := func(source metabase.ObjectStream) metabase.FinishCopyObject {
+			return metabase.FinishCopyObject{
+				ObjectStream:          source,
+				NewBucket:             source.BucketName,
+				NewEncryptedObjectKey: metabasetest.RandObjectKey(),
+				NewStreamID:           testrand.UUID(),
+				NewSegmentKeys: []metabase.EncryptedKeyAndNonce{
+					metabasetest.RandEncryptedKeyAndNonce(0),
+					metabasetest.RandEncryptedKeyAndNonce(1),
+				},
+				NewEncryptedUserData: metabase.EncryptedUserData{
+					EncryptedMetadataNonce:        testrand.Nonce().Bytes(),
+					EncryptedMetadataEncryptedKey: testrand.Bytes(32),
+				},
+			}
+		}
+
+		t.Run("replaced", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			source := metabasetest.RandObjectStream()
+			metabasetest.CreateTestObject{}.Run(ctx, t, db, source, 2)
+
+			// An unversioned commit deletes the source and its segments.
+			changes.Store(source.StreamID, func() {
+				replacement := source
+				replacement.Version++
+				replacement.StreamID = testrand.UUID()
+				metabasetest.CreateTestObject{}.Run(ctx, t, db, replacement, 2)
+			})
+			metabasetest.FinishCopyObject{
+				Opts:     copyOf(source),
+				ErrClass: &metabase.ErrObjectNotFound,
+				ErrText:  "object was changed during copy",
+			}.Check(ctx, t, db)
+		})
+
+		t.Run("overwritten in place", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			source := metabasetest.RandObjectStream()
+			metabasetest.CreateTestObject{}.Run(ctx, t, db, source, 2)
+
+			// An unversioned commit over the latest version keeps the version, with a new stream.
+			replacement := source
+			replacement.StreamID = testrand.UUID()
+			changes.Store(source.StreamID, func() {
+				object := metabasetest.CommitInlineObject{Opts: metabase.CommitInlineObject{
+					ObjectStream: replacement,
+					Encryption:   metabasetest.DefaultEncryption,
+					CommitInlineSegment: metabase.CommitInlineSegment{
+						ObjectStream:      replacement,
+						EncryptedKey:      testrand.Bytes(32),
+						EncryptedKeyNonce: testrand.Nonce().Bytes(),
+						PlainSize:         4,
+						InlineData:        testrand.Bytes(4),
+					},
+				}}.Check(ctx, t, db)
+				require.Equal(t, source.Version, object.Version)
+			})
+			metabasetest.FinishCopyObject{
+				Opts:     copyOf(source),
+				ErrClass: &metabase.ErrObjectNotFound,
+				ErrText:  "object was changed during copy",
+			}.Check(ctx, t, db)
+		})
+
+		t.Run("segments missing", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			source := metabasetest.RandObjectStream()
+			require.NoError(t, db.TestingBatchInsertObjects(ctx, []metabase.RawObject{{
+				ObjectStream: source,
+				Status:       metabase.CommittedUnversioned,
+				SegmentCount: 2,
+				Encryption:   metabasetest.DefaultEncryption,
+			}}))
+
+			metabasetest.FinishCopyObject{
+				Opts:     copyOf(source),
+				ErrClass: &metabase.Error,
+				ErrText:  "unable to copy object: missing segments: could not load all of the segment information",
+			}.Check(ctx, t, db)
 		})
 	})
 }

@@ -49,6 +49,9 @@ type Config struct {
 	// TestingAfterPrecommitQuery is called after the precommit query of a transaction that writes
 	// to an object's location, which lets tests make concurrent writes overlap.
 	TestingAfterPrecommitQuery func()
+	// TestingBeforeCopySegments is called by FinishCopyObject with the source between reading the
+	// object and its segments, which lets tests change the source in between.
+	TestingBeforeCopySegments func(source ObjectStream)
 
 	// ProjectToAdapter assigns projects to a metabase backend by its label. A
 	// backend is labeled in the connection string ("label=tidb://...") and

@@ -11,6 +11,8 @@ import (
 	"math/rand/v2"
 	"time"
 
+	"github.com/zeebo/errs"
+
 	"storj.io/common/storj"
 	"storj.io/common/uuid"
 	"storj.io/storj/shared/dbutil/pgutil"
@@ -56,6 +58,9 @@ func (db *DB) BeginCopyObject(ctx context.Context, opts BeginCopyObject) (_ Begi
 
 	return BeginCopyObjectResult(result), nil
 }
+
+// errMissingSegments is the error of reading fewer segments than the object has.
+var errMissingSegments = errs.Class("missing segments")
 
 // FinishCopyObject holds all data needed to finish object copy.
 type FinishCopyObject struct {
@@ -278,7 +283,19 @@ func (db *DB) FinishCopyObject(ctx context.Context, opts FinishCopyObject) (obje
 		return Object{}, ErrInvalidRequest.New("wrong number of segments keys received (received %d, need %d)", len(opts.NewSegmentKeys), sourceObject.SegmentCount)
 	}
 
+	if hook := db.config.TestingBeforeCopySegments; hook != nil {
+		hook(sourceObject.ObjectStream)
+	}
+
 	newSegments, err := adapter.getSegmentsForCopy(ctx, sourceObject)
+	if errMissingSegments.Has(err) {
+		// Check whether the source changed, since an overwrite after reading it deletes its segments.
+		current, getErr := adapter.getObjectNonPendingExactVersion(ctx, opts)
+		if ErrObjectNotFound.Has(getErr) || (getErr == nil && current.StreamID != opts.StreamID) {
+			return Object{}, ErrObjectNotFound.New("object was changed during copy")
+		}
+		err = errs.Combine(err, getErr)
+	}
 	if err != nil {
 		return Object{}, Error.New("unable to copy object: %w", err)
 	}
@@ -462,7 +479,7 @@ func (p *PostgresAdapter) getSegmentsForCopy(ctx context.Context, sourceObject O
 		}
 
 		if index != int(sourceObject.SegmentCount) {
-			return Error.New("could not load all of the segment information")
+			return errMissingSegments.New("could not load all of the segment information")
 		}
 
 		return nil
@@ -515,7 +532,7 @@ func (t *TiDBAdapter) getSegmentsForCopy(ctx context.Context, sourceObject Objec
 			return err
 		}
 		if index != int(sourceObject.SegmentCount) {
-			return Error.New("could not load all of the segment information")
+			return errMissingSegments.New("could not load all of the segment information")
 		}
 		return nil
 	})
