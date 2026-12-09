@@ -82,6 +82,22 @@
                 hide-details
             />
         </v-alert>
+
+        <v-alert v-if="showLexicographicListingsOption" color="default" variant="tonal" width="auto" class="mt-4">
+            <h2 class="text-title-small">Object Key Encryption</h2>
+            <v-checkbox
+                id="Enable Lexicographic Listings"
+                v-model="lexicographicListings"
+                class="mt-2"
+                density="comfortable"
+                hide-details
+                label="Enable lexicographically ordered listings"
+            />
+            <p class="text-body-small text-medium-emphasis mt-1">
+                Stores object keys without encryption so S3-compatible tools list objects in lexicographical order.
+                Bucket eventing also requires unencrypted keys. This can't be changed after the project is created.
+            </p>
+        </v-alert>
     </v-form>
 </template>
 
@@ -89,6 +105,7 @@
 import { computed, ref, watch } from 'vue';
 import {
     VAlert,
+    VCheckbox,
     VCol,
     VForm,
     VIcon,
@@ -127,6 +144,7 @@ const notify = useNotify();
 const { isLoading, withLoading } = useLoading();
 
 const satelliteManagedEncryptionEnabled = computed(() => configStore.state.config.satelliteManagedEncryptionEnabled);
+const managedEncryptionPathEncryptionEnabled = computed(() => configStore.state.config.managedEncryptionPathEncryptionEnabled);
 
 const showEncryptionDropdown = computed(() =>
     configStore.isDefaultBrand && satelliteManagedEncryptionEnabled.value && !configStore.state.config.hideProjectEncryptionOptions,
@@ -188,6 +206,14 @@ const formValid = ref(false);
 const name = ref('');
 const description = ref('');
 const passphraseManageMode = ref<ManagePassphraseMode>(satelliteManagedEncryptionEnabled.value ? 'auto' : 'manual');
+const lexicographicListings = ref(!managedEncryptionPathEncryptionEnabled.value);
+// Shown for satellite-managed encryption in automatic mode, on every brand,
+// unless the satellite hides project encryption options.
+const showLexicographicListingsOption = computed(() =>
+    satelliteManagedEncryptionEnabled.value
+    && passphraseManageMode.value === 'auto'
+    && !configStore.state.config.hideProjectEncryptionOptions,
+);
 const selectedPlacement = ref<number>(allowedPlacements.value[0]?.id ?? 0);
 
 async function submit(): Promise<void> {
@@ -199,7 +225,8 @@ async function submit(): Promise<void> {
             const fields = new ProjectFields(
                 name.value, description.value, usersStore.state.user.id,
                 passphraseManageMode.value === 'auto',
-                placementLockedAtCreation.value ? selectedPlacement.value : 0);
+                placementLockedAtCreation.value ? selectedPlacement.value : 0,
+                showLexicographicListingsOption.value ? !lexicographicListings.value : undefined);
             project = await projectsStore.createProject(fields);
         } catch (error) {
             error.message = `Failed to create project. ${error.message}`;
@@ -220,6 +247,7 @@ function reset(): void {
     name.value = '';
     description.value = '';
     passphraseManageMode.value = satelliteManagedEncryptionEnabled.value ? 'auto' : 'manual';
+    lexicographicListings.value = !managedEncryptionPathEncryptionEnabled.value;
     selectedPlacement.value = allowedPlacements.value[0]?.id ?? 0;
 }
 

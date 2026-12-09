@@ -44,6 +44,7 @@ export class ProjectsHttpApi implements ProjectsApi {
             description: projectFields.description,
             managePassphrase: projectFields.managePassphrase,
             placement: projectFields.placement,
+            pathEncryption: projectFields.pathEncryption,
         };
 
         const response = await this.http.post(this.ROOT_PATH, JSON.stringify(data), { csrfProtectionToken });
