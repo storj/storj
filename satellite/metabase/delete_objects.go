@@ -140,6 +140,37 @@ func (db *DB) DeleteObjects(ctx context.Context, opts DeleteObjects) (result Del
 	processedOpts := opts.processResults()
 	result.Items = processedOpts.results
 
+	// Resolve the null versions before the last-committed items are processed, so
+	// that each null-version item addresses the null version that existed before
+	// the request. Otherwise, in a bucket with versioning suspended, a null-version
+	// item would resolve the delete marker that a last-committed item for the same
+	// key inserted earlier in the request and delete it, making an older version
+	// visible again. A zero value means that the null version did not exist.
+	nullStreamVersionIDs := make([]StreamVersionID, len(processedOpts.results))
+	for i := range processedOpts.results {
+		resultItem := &processedOpts.results[i]
+		if !resultItem.RequestedNullVersion {
+			continue
+		}
+
+		var nullObject Object
+		nullObject, err = adapter.GetObjectNullVersion(ctx, GetObjectNullVersion{
+			ObjectLocation: ObjectLocation{
+				ProjectID:  opts.ProjectID,
+				BucketName: opts.BucketName,
+				ObjectKey:  resultItem.ObjectKey,
+			},
+		})
+		if err != nil {
+			if ErrObjectNotFound.Has(err) {
+				err = nil
+				continue
+			}
+			return result, Error.Wrap(err)
+		}
+		nullStreamVersionIDs[i] = nullObject.StreamVersionID()
+	}
+
 	for i := 0; i < processedOpts.lastCommittedCount; i++ {
 		resultItem := &processedOpts.results[i]
 
@@ -179,6 +210,14 @@ func (db *DB) DeleteObjects(ctx context.Context, opts DeleteObjects) (result Del
 					ObjectKey:       resultItem.ObjectKey,
 					StreamVersionID: sv,
 				}]; ok {
+					processedOpts.results[i].Removed = deleteInfo
+					processedOpts.results[i].Status = storj.DeleteObjectsStatusOK
+				}
+				// The same applies when the version is specified as the null version.
+				if i, ok := processedOpts.resultsIndices[deleteObjectsKey{
+					ObjectKey:   resultItem.ObjectKey,
+					NullVersion: true,
+				}]; ok && nullStreamVersionIDs[i] == sv {
 					processedOpts.results[i].Removed = deleteInfo
 					processedOpts.results[i].Status = storj.DeleteObjectsStatusOK
 				}
@@ -238,23 +277,14 @@ func (db *DB) DeleteObjects(ctx context.Context, opts DeleteObjects) (result Del
 
 		streamVersionID := resultItem.RequestedStreamVersionID
 		if resultItem.RequestedNullVersion {
-			var nullObject Object
-			nullObject, err = adapter.GetObjectNullVersion(ctx, GetObjectNullVersion{
-				ObjectLocation: ObjectLocation{
-					ProjectID:  opts.ProjectID,
-					BucketName: opts.BucketName,
-					ObjectKey:  resultItem.ObjectKey,
-				},
-			})
-			if err != nil {
-				if ErrObjectNotFound.Has(err) {
-					resultItem.Status = storj.DeleteObjectsStatusNotFound
-					err = nil
-					continue
-				}
-				return result, Error.Wrap(err)
+			streamVersionID = nullStreamVersionIDs[i]
+			if streamVersionID.IsZero() {
+				// The object did not have a null version before the request. In
+				// particular, it must not delete a delete marker that another item
+				// in the request inserted into the null version.
+				resultItem.Status = storj.DeleteObjectsStatusNotFound
+				continue
 			}
-			streamVersionID = nullObject.StreamVersionID()
 		}
 
 		var deleteObjectResult DeleteObjectResult

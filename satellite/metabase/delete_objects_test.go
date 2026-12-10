@@ -647,6 +647,93 @@ func TestDeleteObjects(t *testing.T) {
 
 				metabasetest.Verify{}.Check(ctx, t, db)
 			})
+
+			t.Run("Suspended with last committed item", func(t *testing.T) {
+				defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+				// An older versioned version below the null version.
+				objStream := randObjectStream()
+				versionedObj, _ := createObject(t, objStream, true)
+
+				nullStream := objStream
+				nullStream.Version++
+				nullStream.StreamID = testrand.UUID()
+				nullObj, _ := createObject(t, nullStream, false)
+
+				result, err := db.DeleteObjects(ctx, metabase.DeleteObjects{
+					ProjectID:  projectID,
+					BucketName: bucketName,
+					Suspended:  true,
+					Items: []metabase.DeleteObjectsItem{
+						{ObjectKey: nullObj.ObjectKey},
+						{ObjectKey: nullObj.ObjectKey, NullVersion: true},
+					},
+				})
+				require.NoError(t, err)
+				require.Len(t, result.Items, 2)
+
+				// The last committed item removes the null object and adds a delete marker.
+				lastCommitted := result.Items[0]
+				require.NotNil(t, lastCommitted.Marker)
+
+				// The null version item must not remove the marker added by the same request.
+				nullItem := result.Items[1]
+				if nullItem.Removed != nil {
+					require.NotEqual(t, lastCommitted.Marker.StreamVersionID, nullItem.Removed.StreamVersionID,
+						"null version item removed the delete marker created by the same request")
+				}
+
+				// The object must stay deleted: the older versioned version must not become the latest again.
+				_, err = db.GetObjectLastCommitted(ctx, metabase.GetObjectLastCommitted{
+					ObjectLocation: versionedObj.Location(),
+				})
+				require.True(t, metabase.ErrObjectNotFound.Has(err), "object came back after delete: %v", err)
+			})
+
+			t.Run("Unversioned bucket with last committed item", func(t *testing.T) {
+				defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+				obj, _ := createObject(t, randObjectStream(), false)
+
+				metabasetest.DeleteObjects{
+					Opts: metabase.DeleteObjects{
+						ProjectID:  projectID,
+						BucketName: bucketName,
+						Items: []metabase.DeleteObjectsItem{
+							{ObjectKey: obj.ObjectKey},
+							{ObjectKey: obj.ObjectKey, NullVersion: true},
+						},
+					},
+					Result: metabase.DeleteObjectsResult{
+						Items: []metabase.DeleteObjectsResultItem{
+							{
+								ObjectKey: obj.ObjectKey,
+								Removed: &metabase.DeleteObjectsInfo{
+									StreamVersionID:    obj.StreamVersionID(),
+									Status:             metabase.CommittedUnversioned,
+									CreatedAt:          obj.CreatedAt,
+									TotalEncryptedSize: obj.TotalEncryptedSize,
+								},
+								Status: storj.DeleteObjectsStatusOK,
+							},
+							{
+								ObjectKey:            obj.ObjectKey,
+								RequestedNullVersion: true,
+								Removed: &metabase.DeleteObjectsInfo{
+									StreamVersionID:    obj.StreamVersionID(),
+									Status:             metabase.CommittedUnversioned,
+									CreatedAt:          obj.CreatedAt,
+									TotalEncryptedSize: obj.TotalEncryptedSize,
+								},
+								Status: storj.DeleteObjectsStatusOK,
+							},
+						},
+						DeletedSegmentCount: int64(obj.SegmentCount),
+					},
+				}.Check(ctx, t, db)
+
+				metabasetest.Verify{}.Check(ctx, t, db)
+			})
 		})
 
 		runVersionedTests := func(t *testing.T, objectLockEnabled bool) {
