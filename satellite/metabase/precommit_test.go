@@ -306,3 +306,40 @@ func TestPrecommitQuery(t *testing.T) {
 		})
 	})
 }
+
+// TestPrecommitMultipleCommittedVersions checks that writes refuse a location with more than one
+// committed unversioned version, which only corrupt data has.
+func TestPrecommitMultipleCommittedVersions(t *testing.T) {
+	// Without TestingUniqueUnversioned, the database accepts the second committed version.
+	metabasetest.RunWithConfig(t, metabase.Config{
+		ApplicationName: "satellite-metabase-test",
+	}, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
+		obj := metabasetest.RandObjectStream()
+		var objects []metabase.RawObject
+		for _, version := range []metabase.Version{1, 2} {
+			stream := obj
+			stream.Version = version
+			stream.StreamID = testrand.UUID()
+			objects = append(objects, metabase.RawObject{ObjectStream: stream, Status: metabase.CommittedUnversioned})
+		}
+		require.NoError(t, db.TestingBatchInsertObjects(ctx, objects))
+
+		const errMsg = "internal error: multiple committed unversioned objects"
+
+		t.Run("commit", func(t *testing.T) {
+			pending := obj
+			pending.Version = 3
+			metabasetest.CreatePendingObject(ctx, t, db, pending, 0)
+			_, err := db.CommitObject(ctx, metabase.CommitObject{ObjectStream: pending})
+			require.ErrorContains(t, err, errMsg)
+		})
+
+		t.Run("delete", func(t *testing.T) {
+			_, err := db.DeleteObjectLastCommitted(ctx, metabase.DeleteObjectLastCommitted{
+				ObjectLocation: obj.Location(),
+				IfMatch:        metabase.IfMatch{Exists: true},
+			})
+			require.ErrorContains(t, err, errMsg)
+		})
+	})
+}
