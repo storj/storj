@@ -9,6 +9,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/zeebo/errs"
@@ -18,9 +19,8 @@ import (
 	"storj.io/storj/shared/tagsql"
 )
 
-// batchGuardVar is the session variable a checked-write guard writes its failure
-// message into. It is read back only when finalizing errors, to recover which
-// check failed and the actual vs expected counts.
+// batchGuardVar is the session variable a checked-write guard records the failed check and its
+// count in, as "check:count". It's read back only when the guard trips.
 const batchGuardVar = "@btx_guard"
 
 // batchGuardDO aborts the surrounding multi-statement (before COMMIT) when
@@ -84,8 +84,8 @@ type Tx struct {
 }
 
 // batchStatement is a write enqueued by EnqueueExec / EnqueueExecExpectAffectedCount
-// until it's sent. When checked, the statement must affect exactly expectRows;
-// desc labels it in the guard's failure message.
+// until it's sent. When checked, the statement must affect exactly expectRows, and desc names it in
+// the error if it doesn't.
 type batchStatement struct {
 	statement  string
 	args       []any
@@ -124,9 +124,9 @@ func (tx *Tx) send(ctx context.Context, query string, args []any, run func(query
 	if carried {
 		tx.sentEarly = true
 	}
-	head, headArgs, hasGuard, writeIndexes := tx.buildFinal()
+	head, headArgs, checks, writeIndexes := tx.buildFinal()
 	if err := run(head+query, append(headArgs, args...)); err != nil {
-		err = tx.finalizeErr(ctx, hasGuard, err)
+		err = tx.finalizeErr(ctx, checks, err)
 		if carried {
 			tx.err = err
 		}
@@ -211,9 +211,9 @@ func (tx *Tx) EnqueueExecExpectAffectedCount(expectRows int64, desc string, stat
 // not yet emitted) into a SQL fragment ready to have a trailing statement and
 // COMMIT appended. Checked writes (EnqueueExecExpectAffectedCount) capture their affected-row
 // count and contribute a guard that aborts the multi-statement before COMMIT on
-// a mismatch; hasGuard reports whether such a guard was emitted, so the caller
-// knows the failure message can be read back. The returned args bind the write
-// placeholders followed by the guard's desc placeholders, matching the SQL order.
+// a mismatch. checks are the checked writes, in the order the guard numbers them,
+// so the caller can read back which failed. The returned args bind the write
+// placeholders.
 //
 // writeIndexes[k] is the 0-based position of the k-th enqueued write's statement
 // within the folded multi-statement. The mysql driver returns one
@@ -221,13 +221,9 @@ func (tx *Tx) EnqueueExecExpectAffectedCount(expectRows int64, desc string, stat
 // raw-Exec commit (CommitWithResults) map results back to each EnqueueExec call —
 // accounting for the prelude, guard reset, per-check SET, CASE and DO statements
 // that occupy their own slots.
-func (tx *Tx) buildFinal() (head string, args []any, hasGuard bool, writeIndexes []int) {
-	for _, p := range tx.pending {
-		if p.checked {
-			hasGuard = true
-			break
-		}
-	}
+func (tx *Tx) buildFinal() (head string, args []any, checks []batchStatement, writeIndexes []int) {
+	// The guard is reset before the writes.
+	hasGuard := slices.ContainsFunc(tx.pending, func(p batchStatement) bool { return p.checked })
 
 	var sb strings.Builder
 	prelude := tx.prefix()
@@ -244,9 +240,7 @@ func (tx *Tx) buildFinal() (head string, args []any, hasGuard bool, writeIndexes
 
 	writeArgs := make([]any, 0, len(tx.pending))
 	writeIndexes = make([]int, 0, len(tx.pending))
-	var descArgs []any
 	var guardCase strings.Builder
-	checks := 0
 	for _, p := range tx.pending {
 		sb.WriteString(p.statement)
 		sb.WriteByte(';')
@@ -254,12 +248,12 @@ func (tx *Tx) buildFinal() (head string, args []any, hasGuard bool, writeIndexes
 		writeIndexes = append(writeIndexes, stmtIndex)
 		stmtIndex++
 		if p.checked {
-			fmt.Fprintf(&sb, "SET @c%d=ROW_COUNT();", checks)
+			check := len(checks)
+			checks = append(checks, p)
+			fmt.Fprintf(&sb, "SET @c%d=ROW_COUNT();", check)
 			stmtIndex++
-			fmt.Fprintf(&guardCase, "WHEN @c%d<>%d THEN CONCAT(?,' affected ',@c%d,', expected %d') ",
-				checks, p.expectRows, checks, p.expectRows)
-			descArgs = append(descArgs, p.desc)
-			checks++
+			// The guard records which check failed and its count, as "check:count".
+			fmt.Fprintf(&guardCase, "WHEN @c%d<>%d THEN CONCAT('%d:',@c%d) ", check, p.expectRows, check, check)
 		}
 	}
 	tx.pending = nil
@@ -272,23 +266,38 @@ func (tx *Tx) buildFinal() (head string, args []any, hasGuard bool, writeIndexes
 		sb.WriteByte(';')
 	}
 
-	return sb.String(), append(writeArgs, descArgs...), hasGuard, writeIndexes
+	return sb.String(), writeArgs, checks, writeIndexes
 }
 
 // finalizeErr converts an error from the finalizing round trip into the most
-// specific error available. When the batch carried a guard that tripped, the
-// failure message it stored in the session variable is read back — the variable
-// survives the aborted statement on the still-open transaction — and returned;
-// otherwise the original error (for example a enqueued write that failed
-// outright) is returned.
-func (tx *Tx) finalizeErr(ctx context.Context, hasGuard bool, execErr error) error {
-	if hasGuard {
-		var msg sql.NullString
-		if err := tx.conn.QueryRowContext(ctx, "SELECT "+batchGuardVar).Scan(&msg); err == nil && msg.Valid {
-			return errs.New("tidbutil.Tx: %s", msg.String)
+// specific error available. When a guard of checks tripped, it reads back which
+// check failed and its count from the session variable, which survives the aborted
+// statement on the still-open transaction, and returns *txutil.AffectedCountError.
+// Otherwise it returns the original error, such as that of a queued write that
+// failed outright.
+func (tx *Tx) finalizeErr(ctx context.Context, checks []batchStatement, execErr error) error {
+	// Read the guard only if it tripped, since a batch that failed before resetting it leaves the
+	// value of an earlier transaction on the connection.
+	if len(checks) > 0 && isSubqueryRows(execErr) {
+		var failed sql.NullString
+		if err := tx.conn.QueryRowContext(ctx, "SELECT "+batchGuardVar).Scan(&failed); err == nil && failed.Valid {
+			if countErr := guardErr(checks, failed.String); countErr != nil {
+				return errs.Wrap(countErr)
+			}
 		}
 	}
 	return errs.Wrap(execErr)
+}
+
+// guardErr returns the error of the failed check that the guard recorded as "check:count", or nil
+// if the value doesn't name one.
+func guardErr(checks []batchStatement, failed string) *txutil.AffectedCountError {
+	var check int
+	var count int64
+	if n, _ := fmt.Sscanf(failed, "%d:%d", &check, &count); n != 2 || check < 0 || check >= len(checks) {
+		return nil
+	}
+	return &txutil.AffectedCountError{Desc: checks[check].desc, Affected: count, Expected: checks[check].expectRows}
 }
 
 // commit dispatches the buffered writes, any affected-row guard, and COMMIT in a

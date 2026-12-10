@@ -8,7 +8,11 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
+	"strconv"
+	"strings"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/zeebo/errs"
@@ -29,6 +33,8 @@ type Tx struct {
 	conn    tagsql.Conn
 	started bool
 	pending pgx.Batch
+	// checks are the checks of the pending writes, nil for a write without one.
+	checks []*affectedCheck
 	// err is the error sending BEGIN or the queued writes, which fails the transaction whatever fn
 	// returns.
 	err error
@@ -105,8 +111,8 @@ func (tx *Tx) SendBatch(ctx context.Context, batch *pgx.Batch, read func(pgx.Bat
 	}
 
 	begins := !tx.started
-	pending := tx.pending
-	tx.pending = pgx.Batch{}
+	pending, checks := tx.pending, tx.checks
+	tx.pending, tx.checks = pgx.Batch{}, nil
 
 	var full pgx.Batch
 	if begins {
@@ -132,9 +138,9 @@ func (tx *Tx) SendBatch(ctx context.Context, batch *pgx.Batch, read func(pgx.Bat
 				return tx.err
 			}
 		}
-		for range pending.Len() {
+		for i := range pending.Len() {
 			if _, err := results.Exec(); err != nil {
-				tx.err = Error.Wrap(err)
+				tx.err = Error.Wrap(checkErr(checks[i], err))
 				return tx.err
 			}
 		}
@@ -147,6 +153,50 @@ func (tx *Tx) SendBatch(ctx context.Context, batch *pgx.Batch, read func(pgx.Bat
 // QueryRowContext send it with a round trip of its own, so read with SendBatch or dx.Do after it.
 func (tx *Tx) EnqueueExec(statement string, args ...any) {
 	tx.pending.Queue(statement, args...)
+	tx.checks = append(tx.checks, nil)
+}
+
+// EnqueueExecExpectAffectedCount is like EnqueueExec, but the write must affect expectRows rows, or
+// the transaction fails with *txutil.AffectedCountError naming desc. The database checks the
+// count, so the check doesn't cost an additional round trip. statement must be a single INSERT,
+// UPDATE or DELETE without RETURNING, and its placeholders must be $1 to $len(args).
+func (tx *Tx) EnqueueExecExpectAffectedCount(expectRows int64, desc string, statement string, args ...any) {
+	tx.pending.Queue(checkedStatement(statement, len(args)+1), append(args[:len(args):len(args)], expectRows)...)
+	tx.checks = append(tx.checks, &affectedCheck{desc: desc, expected: expectRows})
+}
+
+type affectedCheck struct {
+	desc     string
+	expected int64
+}
+
+// affectedPrefix starts the text a failed check casts to an integer. The cast fails the statement,
+// since plain SQL can't raise an error, and its error message carries the text.
+const affectedPrefix = "pgxutil affected "
+
+// checkedStatement wraps statement in a query that fails unless it affects the number of rows in
+// $expectParam, which is a parameter so that every count shares one prepared statement.
+func checkedStatement(statement string, expectParam int) string {
+	return fmt.Sprintf(`WITH checked AS (%s RETURNING 1)
+		SELECT CASE count(*) WHEN $%d::INT8 THEN 0 ELSE CAST('%s' || count(*)::TEXT AS INT) END FROM checked`,
+		strings.TrimSpace(statement), expectParam, affectedPrefix)
+}
+
+// checkErr returns the error of a write that failed, as *txutil.AffectedCountError if its check
+// failed.
+func checkErr(check *affectedCheck, err error) error {
+	var pgErr *pgconn.PgError
+	if check == nil || !errors.As(err, &pgErr) || pgErr.Code != pgerrcode.InvalidTextRepresentation {
+		return err
+	}
+	// Postgres and CockroachDB quote the text in the message.
+	_, rest, ok := strings.Cut(pgErr.Message, affectedPrefix)
+	digits, _, _ := strings.Cut(rest, `"`)
+	affected, parseErr := strconv.ParseInt(digits, 10, 64)
+	if !ok || parseErr != nil {
+		return err
+	}
+	return &txutil.AffectedCountError{Desc: check.desc, Affected: affected, Expected: check.expected}
 }
 
 // commit sends the queued writes and COMMIT in one round trip. It does nothing if no statement

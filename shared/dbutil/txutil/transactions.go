@@ -8,6 +8,7 @@ package txutil
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"time"
 
 	"github.com/spacemonkeygo/monkit/v3"
@@ -18,6 +19,18 @@ import (
 )
 
 var mon = monkit.Package()
+
+// AffectedCountError is the error of a write that pgxutil.Tx or tidbutil.Tx queued with a check of
+// the number of rows it affects, and that affected a different number.
+type AffectedCountError struct {
+	Desc     string
+	Affected int64
+	Expected int64
+}
+
+func (e *AffectedCountError) Error() string {
+	return fmt.Sprintf("%s affected %d rows, expected %d", e.Desc, e.Affected, e.Expected)
+}
 
 // WithTx starts a transaction on the given sql.DB. The transaction is started in the appropriate
 // manner, and will be restarted if appropriate. While in the transaction, fn is called with a

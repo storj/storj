@@ -23,6 +23,7 @@ import (
 	"storj.io/storj/shared/dbutil/pgutil/pgerrcode"
 	"storj.io/storj/shared/dbutil/pgxutil"
 	"storj.io/storj/shared/dbutil/tempdb"
+	"storj.io/storj/shared/dbutil/txutil"
 	"storj.io/storj/shared/tagsql"
 )
 
@@ -221,6 +222,102 @@ func TestWithTx(t *testing.T) {
 			// The error isn't repeated by closing the batch's results.
 			require.Equal(t, 1, strings.Count(err.Error(), "SQLSTATE 23505"), err)
 			require.Equal(t, 2, count(t))
+		})
+
+		t.Run("checked writes", func(t *testing.T) {
+			require.NoError(t, pgxutil.WithTx(ctx, db.DB, func(ctx context.Context, tx *pgxutil.Tx) error {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO items VALUES (50, 'fifty'), (51, 'fifty-one')`); err != nil {
+					return err
+				}
+				tx.EnqueueExecExpectAffectedCount(2, "mark both", `
+					UPDATE items SET label = label || '!' WHERE id IN (50, 51)
+				`)
+				tx.EnqueueExecExpectAffectedCount(1, "rename one", `UPDATE items SET label = $2 WHERE id = $1`, 50, "uno")
+				return nil
+			}))
+			labels := map[int]string{}
+			require.NoError(t, dx.WithRows(db.QueryContext(ctx, `SELECT id, label FROM items WHERE id IN (50, 51)`))(func(rows dx.Rows) error {
+				for rows.Next() {
+					var id int
+					var label string
+					if err := rows.Scan(&id, &label); err != nil {
+						return err
+					}
+					labels[id] = label
+				}
+				return nil
+			}))
+			require.Equal(t, map[int]string{50: "uno", 51: "fifty-one!"}, labels)
+
+			_, err := db.ExecContext(ctx, `DELETE FROM items WHERE id IN (50, 51)`)
+			require.NoError(t, err)
+		})
+
+		t.Run("checked writes share a prepared statement", func(t *testing.T) {
+			// The count is a parameter, so that every count shares one prepared statement.
+			const update = `UPDATE items SET label = label WHERE id = ANY($1)`
+			var prepared int
+			require.NoError(t, pgxutil.WithTx(ctx, db.DB, func(ctx context.Context, tx *pgxutil.Tx) error {
+				prepared = 0
+				if _, err := tx.ExecContext(ctx, `INSERT INTO items VALUES (70, 'seventy'), (71, 'seventy-one')`); err != nil {
+					return err
+				}
+				for _, ids := range [][]int64{{}, {70}, {70, 71}} {
+					tx.EnqueueExecExpectAffectedCount(int64(len(ids)), "touch", update, ids)
+					if _, err := tx.ExecContext(ctx, `SELECT 1`); err != nil {
+						return err
+					}
+				}
+				return dx.WithRows(tx.QueryContext(ctx, `SELECT statement FROM pg_prepared_statements`))(func(rows dx.Rows) error {
+					for rows.Next() {
+						var statement string
+						if err := rows.Scan(&statement); err != nil {
+							return err
+						}
+						if strings.HasPrefix(statement, "WITH checked AS ("+update) {
+							prepared++
+						}
+					}
+					return nil
+				})
+			}))
+			// CockroachDB doesn't list the statements that clients prepare.
+			if db.Name() == tagsql.PostgresName {
+				require.Equal(t, 1, prepared)
+			}
+
+			_, err := db.ExecContext(ctx, `DELETE FROM items WHERE id IN (70, 71)`)
+			require.NoError(t, err)
+		})
+
+		t.Run("checked write fails the transaction", func(t *testing.T) {
+			requireCount := func(t *testing.T, err error, affected int64) {
+				var countErr *txutil.AffectedCountError
+				require.ErrorAs(t, err, &countErr)
+				require.Equal(t, txutil.AffectedCountError{Desc: "one item", Affected: affected, Expected: 1}, *countErr)
+			}
+			before := count(t)
+
+			// The check fails before COMMIT, and nothing is committed.
+			err := pgxutil.WithTx(ctx, db.DB, func(ctx context.Context, tx *pgxutil.Tx) error {
+				tx.EnqueueExec(`INSERT INTO items VALUES (60, 'sixty')`)
+				tx.EnqueueExecExpectAffectedCount(1, "one item", `DELETE FROM items WHERE id = $1`, 61)
+				return nil
+			})
+			requireCount(t, err, 0)
+
+			// It fails the next statement, and the transaction even if fn ignores the error.
+			err = pgxutil.WithTx(ctx, db.DB, func(ctx context.Context, tx *pgxutil.Tx) error {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO items VALUES (60, 'sixty'), (61, 'sixty-one')`); err != nil {
+					return err
+				}
+				tx.EnqueueExecExpectAffectedCount(1, "one item", `UPDATE items SET label = label WHERE id IN (60, 61)`)
+				_, err := tx.ExecContext(ctx, `INSERT INTO items VALUES (62, 'sixty-two')`)
+				requireCount(t, err, 2)
+				return nil
+			})
+			requireCount(t, err, 2)
+			require.Equal(t, before, count(t))
 		})
 
 		t.Run("retried on a retryable error", func(t *testing.T) {

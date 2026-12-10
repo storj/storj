@@ -17,6 +17,7 @@ import (
 	"storj.io/storj/shared/dbutil/dbtest"
 	"storj.io/storj/shared/dbutil/dx"
 	"storj.io/storj/shared/dbutil/tidbutil"
+	"storj.io/storj/shared/dbutil/txutil"
 	"storj.io/storj/shared/tagsql"
 )
 
@@ -301,10 +302,7 @@ func TestWithTx_EnqueueExecExpectAffectedCount(t *testing.T) {
 		tx.EnqueueExec(`INSERT INTO t VALUES (4,4)`)
 		return nil
 	})
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "objects update")
-	require.Contains(t, err.Error(), "affected 1")
-	require.Contains(t, err.Error(), "expected 2")
+	requireAffectedCount(t, err, "objects update", 1, 2)
 
 	var changed, leaked int
 	require.NoError(t, testDB.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM t WHERE v=2`).Scan(&changed))
@@ -356,11 +354,7 @@ func TestWithTx_MultipleExpectAffectedCount(t *testing.T) {
 		tx.EnqueueExecExpectAffectedCount(2, "second wrong", `UPDATE t SET v=2 WHERE id=3`)
 		return nil
 	})
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "second wrong", "the mismatching check must be the one reported")
-	require.Contains(t, err.Error(), "affected 1")
-	require.Contains(t, err.Error(), "expected 2")
-	require.NotContains(t, err.Error(), "first ok", "the passing check must not be reported")
+	requireAffectedCount(t, err, "second wrong", 1, 2)
 
 	var changed int
 	require.NoError(t, testDB.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM t WHERE v=2`).Scan(&changed))
@@ -373,9 +367,14 @@ func TestWithTx_MultipleExpectAffectedCount(t *testing.T) {
 		tx.EnqueueExecExpectAffectedCount(9, "second wrong", `UPDATE t SET v=3 WHERE id=2`)
 		return nil
 	})
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "first wrong", "the first failing check wins the single guard slot")
-	require.NotContains(t, err.Error(), "second wrong", "later failing checks are shadowed")
+	requireAffectedCount(t, err, "first wrong", 1, 5)
+}
+
+func requireAffectedCount(t *testing.T, err error, desc string, affected, expected int64) {
+	t.Helper()
+	var countErr *txutil.AffectedCountError
+	require.ErrorAs(t, err, &countErr)
+	require.Equal(t, txutil.AffectedCountError{Desc: desc, Affected: affected, Expected: expected}, *countErr)
 }
 
 // TestWithTx_CommitWithExecFailedCheck ensures a failing EnqueueExecAffected
@@ -401,8 +400,7 @@ func TestWithTx_CommitWithExecFailedCheck(t *testing.T) {
 		tx.EnqueueExecExpectAffectedCount(2, "objects update", `UPDATE t SET v=1 WHERE id=1`)
 		return tx.CommitWithExec(ctx, `INSERT INTO t VALUES (2, 2)`)
 	})
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "objects update")
+	requireAffectedCount(t, err, "objects update", 1, 2)
 
 	var changed, finalWrite int
 	require.NoError(t, testDB.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM t WHERE v=1`).Scan(&changed))
@@ -725,8 +723,7 @@ func TestWithTx_CommitWithResultsFailedCheck(t *testing.T) {
 		_, err := tx.CommitWithResults(ctx)
 		return err
 	})
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "update too many")
+	requireAffectedCount(t, err, "update too many", 1, 2)
 
 	var v int
 	require.NoError(t, testDB.DB.QueryRowContext(ctx, `SELECT v FROM t WHERE id=1`).Scan(&v))
@@ -821,12 +818,10 @@ func TestWithTx_QueuedWritesRunInOrder(t *testing.T) {
 	err = tidbutil.WithTx(ctx, testDB.DB, func(ctx context.Context, tx *tidbutil.Tx) error {
 		tx.EnqueueExecExpectAffectedCount(1, "missing row delete", `DELETE FROM t WHERE id = 2`)
 		_, err := tx.ExecContext(ctx, `INSERT INTO t (id) VALUES (3)`)
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "missing row delete")
-		require.Contains(t, err.Error(), "affected 0")
+		requireAffectedCount(t, err, "missing row delete", 0, 1)
 		return err
 	})
-	require.Error(t, err)
+	requireAffectedCount(t, err, "missing row delete", 0, 1)
 
 	var ids []int
 	rows, err := testDB.DB.QueryContext(ctx, `SELECT id FROM t ORDER BY id`)
@@ -944,9 +939,8 @@ func TestWithTx_FailedQueuedWrites(t *testing.T) {
 			}
 			return fmt.Errorf("count: %w", err)
 		})
-		require.Error(t, err)
 		require.NotErrorIs(t, err, context.Canceled)
-		require.Contains(t, err.Error(), "missing row delete affected 0, expected 1")
+		requireAffectedCount(t, err, "missing row delete", 0, 1)
 	}
 
 	err = tidbutil.WithTx(ctx, testDB.DB, func(ctx context.Context, tx *tidbutil.Tx) error {
@@ -967,4 +961,38 @@ func TestWithTx_FailedQueuedWrites(t *testing.T) {
 	require.NoError(t, rows.Err())
 	require.NoError(t, rows.Close())
 	require.Equal(t, []int{1}, ids)
+}
+
+// TestWithTx_StaleGuard checks that a batch that fails before its guard runs reports its own error,
+// rather than a failed check that an earlier transaction left on the connection.
+func TestWithTx_StaleGuard(t *testing.T) {
+	connstr, _, _ := strings.Cut(dbtest.PickTiDB(t), "!!master=")
+
+	ctx := testcontext.New(t)
+
+	testDB, err := tidbutil.OpenUnique(ctx, connstr, "batchtx_stale_guard")
+	require.NoError(t, err)
+	defer ctx.Check(testDB.Close)
+	// Both transactions use the same connection.
+	testDB.DB.SetMaxOpenConns(1)
+
+	_, err = testDB.DB.ExecContext(ctx, `CREATE TABLE t (id INT PRIMARY KEY, v INT)`)
+	require.NoError(t, err)
+	_, err = testDB.DB.ExecContext(ctx, `INSERT INTO t VALUES (1, 0)`)
+	require.NoError(t, err)
+
+	err = tidbutil.WithTx(ctx, testDB.DB, func(ctx context.Context, tx *tidbutil.Tx) error {
+		tx.EnqueueExecExpectAffectedCount(2, "first", `UPDATE t SET v=1 WHERE id=1`)
+		return nil
+	})
+	requireAffectedCount(t, err, "first", 1, 2)
+
+	err = tidbutil.WithTx(ctx, testDB.DB, func(ctx context.Context, tx *tidbutil.Tx) error {
+		tx.EnqueueExecExpectAffectedCount(1, "second", `UPDATE t SET v=2 WHERE id=1`)
+		_, err := tx.ExecContext(ctx, `SELEC 1`)
+		return err
+	})
+	var countErr *txutil.AffectedCountError
+	require.NotErrorAs(t, err, &countErr)
+	require.True(t, tidbutil.IsInvalidSyntax(err), err)
 }

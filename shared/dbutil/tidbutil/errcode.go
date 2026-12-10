@@ -17,6 +17,7 @@ const myErrorClassConstraintViolation = "23"
 const (
 	myErrBadNullError = 1048 // ER_BAD_NULL_ERROR: column cannot be NULL.
 	myErrDupEntry     = 1062 // ER_DUP_ENTRY: duplicate key value.
+	myErrSubquery1Row = 1242 // ER_SUBQUERY_NO_1_ROW: subquery returns more than 1 row.
 )
 
 // errorCodeFrom returns the SQLSTATE error code from the given error, if any.
@@ -42,6 +43,13 @@ func IsDuplicateEntry(err error) bool {
 		return myerr.Number == myErrDupEntry
 	}
 	return false
+}
+
+// isSubqueryRows returns whether err is a subquery returning more than one row (MySQL errno 1242),
+// which is how a guard of checked writes fails.
+func isSubqueryRows(err error) bool {
+	var myerr *mysql.MySQLError
+	return errors.As(err, &myerr) && myerr.Number == myErrSubquery1Row
 }
 
 // IsNotNullViolation returns true if the error is a "column cannot be NULL"
