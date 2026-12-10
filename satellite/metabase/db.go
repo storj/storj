@@ -46,9 +46,10 @@ type Config struct {
 	TestingWrapAdapter       func(Adapter) Adapter
 	// TestingTimestampVersioning uses timestamps for assigning version numbers.
 	TestingTimestampVersioning bool
-	// TestingAfterPrecommitQuery is called after the precommit query of a transaction that writes
-	// to an object's location, which lets tests make concurrent writes overlap.
-	TestingAfterPrecommitQuery func()
+	// TestingAfterPrecommitQuery is called with the stream after the precommit query of a
+	// transaction that writes to an object's location, which lets tests make concurrent writes
+	// overlap or change the object in between.
+	TestingAfterPrecommitQuery func(stream ObjectStream)
 	// TestingBeforeCopySegments is called by FinishCopyObject with the source between reading the
 	// object and its segments, which lets tests change the source in between.
 	TestingBeforeCopySegments func(source ObjectStream)

@@ -948,14 +948,6 @@ var postgresObjectInsertOrUpdateQuery = sync.OnceValue(func() string {
 		` ON CONFLICT (project_id, bucket_name, object_key, version) DO UPDATE SET ` + updates.String()
 })
 
-func postgresInsertOrUpdateObject(ctx context.Context, tx tagsql.ExecQueryer, object *RawObject) error {
-	_, err := tx.ExecContext(ctx, postgresObjectInsertOrUpdateQuery(), postgresObjectArguments(object)...)
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
 var tidbObjectInsertQuery = sync.OnceValue(func() string {
 	cols := strings.Join(rawObjectColumns, ", ")
 	placeholders := strings.Repeat("?, ", len(rawObjectColumns)-1) + "?"

@@ -44,8 +44,9 @@ var (
 )
 
 type commitObjectTransactionAdapter interface {
-	updateSegmentOffsets(ctx context.Context, streamID uuid.UUID, updates []segmentToCommit) (err error)
-	finalizeObjectCommit(ctx context.Context, opts finalizeObjectCommit) (err error)
+	// enqueueSegmentOffsets queues updates of only the segment offsets that changed.
+	enqueueSegmentOffsets(streamID uuid.UUID, updates []segmentToCommit)
+	enqueueObjectCommit(opts finalizeObjectCommit)
 
 	precommitInsertObject(ctx context.Context, object *Object, segments []*Segment) (err error)
 
@@ -324,9 +325,7 @@ func commitObject(ctx context.Context, mainAdapter Adapter, opts CommitObject) (
 			finalSegments = convertToFinalSegments(query.Segments)
 		}
 
-		if err := adapter.updateSegmentOffsets(ctx, opts.StreamID, finalSegments); err != nil {
-			return Error.New("failed to update segments: %w", err)
-		}
+		adapter.enqueueSegmentOffsets(opts.StreamID, finalSegments)
 
 		// TODO: would we even need this when we make main index plain_offset?
 		fixedSegmentSize := int32(0)
@@ -355,13 +354,14 @@ func commitObject(ctx context.Context, mainAdapter Adapter, opts CommitObject) (
 		object.TotalEncryptedSize = totalEncryptedSize
 		object.FixedSegmentSize = fixedSegmentSize
 
-		return adapter.finalizeObjectCommit(ctx, finalizeObjectCommit{
+		adapter.enqueueObjectCommit(finalizeObjectCommit{
 			Initial:                  opts.ObjectStream,
 			Object:                   &object,
 			HasPendingObject:         query.Pending != nil,
 			EncryptedMetadataChanged: opts.SetEncryptedMetadata,
 			ReusedPreviousObject:     reusePreviousObject,
 		})
+		return nil
 	}
 	// On TiDB a concurrent writer (e.g. BeginObject) can take the computed
 	// version between the precommit query and the object write; retrying the
@@ -408,9 +408,7 @@ type finalizeObjectCommit struct {
 	ReusedPreviousObject bool
 }
 
-func (ptx *postgresTransactionAdapter) finalizeObjectCommit(ctx context.Context, opts finalizeObjectCommit) (err error) {
-	defer mon.Task()(&ctx)(&err)
-
+func (ptx *postgresTransactionAdapter) enqueueObjectCommit(opts finalizeObjectCommit) {
 	// TODO this implementation is not optimal for pg/crdb as we can update primary key here
 	// but we made it this way to keep code simpler and consistent between adapters
 
@@ -455,41 +453,24 @@ func (ptx *postgresTransactionAdapter) finalizeObjectCommit(ctx context.Context,
 			)
 		}
 
-		var result sql.Result
-		result, err = ptx.tx.ExecContext(ctx, `
+		ptx.tx.EnqueueExecExpectAffectedCount(1, "commit object update", `
 			UPDATE objects SET `+strings.Join(updateColumns, ", ")+`
 			WHERE (project_id, bucket_name, object_key, version) = ($1, $2, $3, $4)
 		`, values...)
-		if err != nil {
-			return Error.New("failed to update object: %w", err)
-		}
-		if count, err := result.RowsAffected(); count != 1 || err != nil {
-			return Error.New("failed to update object (changed %d rows): %w", count, err)
-		}
-
-		return nil
+		return
 	}
 
-	if err := postgresInsertOrUpdateObject(ctx, ptx.tx, (*RawObject)(object)); err != nil {
-		return Error.New("failed to insert or update object: %w", err)
-	}
+	ptx.tx.EnqueueExec(postgresObjectInsertOrUpdateQuery(), postgresObjectArguments((*RawObject)(object))...)
 
 	if opts.HasPendingObject {
-		_, err = ptx.tx.ExecContext(ctx, `
+		ptx.tx.EnqueueExec(`
 			DELETE FROM objects
 			WHERE (project_id, bucket_name, object_key, version) = ($1, $2, $3, $4)
 		`, initial.ProjectID, initial.BucketName, initial.ObjectKey, initial.Version)
-		if err != nil {
-			return Error.New("failed to delete pending object: %w", err)
-		}
 	}
-
-	return nil
 }
 
-func (tx *tidbTransactionAdapter) finalizeObjectCommit(ctx context.Context, opts finalizeObjectCommit) (err error) {
-	defer mon.Task()(&ctx)(&err)
-
+func (tx *tidbTransactionAdapter) enqueueObjectCommit(opts finalizeObjectCommit) {
 	if tx.transmitEvent {
 		tx.enqueueBucketEvent(BucketEvent{
 			EventName:      s3event.ObjectCreatedPut.Name(),
@@ -545,7 +526,7 @@ func (tx *tidbTransactionAdapter) finalizeObjectCommit(ctx context.Context, opts
 			WHERE (project_id, bucket_name, object_key, version) = (?, ?, ?, ?)
 		`, values...)
 
-		return nil
+		return
 	}
 
 	// Pending object exists, the version is changing, and there's no committed
@@ -555,7 +536,7 @@ func (tx *tidbTransactionAdapter) finalizeObjectCommit(ctx context.Context, opts
 	if opts.HasPendingObject && !opts.ReusedPreviousObject {
 		statement, args := tidbMoveObjectQuery((*RawObject)(object), initial.Version)
 		tx.tx.EnqueueExecExpectAffectedCount(1, "commit move pending object", statement, args...)
-		return nil
+		return
 	}
 
 	tx.tx.EnqueueExec(tidbObjectInsertOrUpdateQuery(), tidbInsertOrUpdateObjectArgs((*RawObject)(object))...)
@@ -566,8 +547,6 @@ func (tx *tidbTransactionAdapter) finalizeObjectCommit(ctx context.Context, opts
 			WHERE (project_id, bucket_name, object_key, version) = (?, ?, ?, ?)
 		`, initial.ProjectID, initial.BucketName, initial.ObjectKey, initial.Version)
 	}
-
-	return nil
 }
 
 func (ptx *postgresTransactionAdapter) precommitEnqueueDeleteExactSegments(streamID uuid.UUID) {
@@ -1159,12 +1138,9 @@ func convertToFinalSegments(segmentsInDatabase []PrecommitSegment) (commit []seg
 	return commit
 }
 
-// updateSegmentOffsets updates segment offsets that didn't match the database state.
-func (ptx *postgresTransactionAdapter) updateSegmentOffsets(ctx context.Context, streamID uuid.UUID, updates []segmentToCommit) (err error) {
-	defer mon.Task()(&ctx)(&err)
-
+func (ptx *postgresTransactionAdapter) enqueueSegmentOffsets(streamID uuid.UUID, updates []segmentToCommit) {
 	if len(updates) == 0 {
-		return nil
+		return
 	}
 
 	// When none of the segments have changed, then the update will be skipped.
@@ -1183,35 +1159,23 @@ func (ptx *postgresTransactionAdapter) updateSegmentOffsets(ctx context.Context,
 		expectedOffset += int64(u.PlainSize)
 	}
 	if len(batch.Positions) == 0 {
-		return nil
+		return
 	}
 
-	updateResult, err := ptx.tx.ExecContext(ctx, `
+	// A segment in the update that's deleted since the precommit query fails the check, rather than
+	// committing the object with the wrong offsets. On CockroachDB, the deletion makes the
+	// transaction retry first.
+	ptx.tx.EnqueueExecExpectAffectedCount(int64(len(batch.Positions)), "commit segment offsets update", `
 		UPDATE segments
 		SET plain_offset = P.plain_offset
 		FROM (SELECT unnest($2::INT8[]), unnest($3::INT8[])) as P(position, plain_offset)
 		WHERE segments.stream_id = $1 AND segments.position = P.position
 	`, streamID, pgutil.Int8Array(batch.Positions), pgutil.Int8Array(batch.PlainOffsets))
-	if err != nil {
-		return Error.New("unable to update segments offsets: %w", err)
-	}
-
-	affected, err := updateResult.RowsAffected()
-	if err != nil {
-		return Error.New("unable to get number of affected segments: %w", err)
-	}
-	if affected != int64(len(batch.Positions)) {
-		return Error.New("not all segments were updated, expected %d got %d", len(batch.Positions), affected)
-	}
-
-	return nil
 }
 
-func (tx *tidbTransactionAdapter) updateSegmentOffsets(ctx context.Context, streamID uuid.UUID, updates []segmentToCommit) (err error) {
-	defer mon.Task()(&ctx)(&err)
-
+func (tx *tidbTransactionAdapter) enqueueSegmentOffsets(streamID uuid.UUID, updates []segmentToCommit) {
 	if len(updates) == 0 {
-		return nil
+		return
 	}
 
 	type update struct {
@@ -1227,7 +1191,7 @@ func (tx *tidbTransactionAdapter) updateSegmentOffsets(ctx context.Context, stre
 		expectedOffset += int64(u.PlainSize)
 	}
 	if len(pending) == 0 {
-		return nil
+		return
 	}
 
 	// One UPDATE per chunk, driving the SET from a derived (position, plain_offset)
@@ -1251,7 +1215,6 @@ func (tx *tidbTransactionAdapter) updateSegmentOffsets(ctx context.Context, stre
 
 		tx.tx.EnqueueExecExpectAffectedCount(int64(len(batch)), "commit segment offsets update", sb.String(), args...)
 	}
-	return nil
 }
 
 // deleteSegmentsNotInCommit deletes the listed segments inside the tx.

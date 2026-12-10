@@ -392,7 +392,7 @@ func (ptx *postgresTransactionAdapter) precommitQuery(ctx context.Context, opts 
 	}
 
 	if hook := ptx.postgresAdapter.config.TestingAfterPrecommitQuery; hook != nil {
-		hook()
+		hook(opts.ObjectStream)
 	}
 	return &info, nil
 }
@@ -614,7 +614,7 @@ func (tx *tidbTransactionAdapter) precommitQuery(ctx context.Context, opts Preco
 		info.Pending = &pending
 	}
 	if hook := tx.tidbAdapter.config.TestingAfterPrecommitQuery; hook != nil {
-		hook()
+		hook(opts.ObjectStream)
 	}
 	return &info, nil
 }

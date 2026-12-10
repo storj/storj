@@ -24,6 +24,7 @@ import (
 	"storj.io/storj/satellite/metabase"
 	"storj.io/storj/satellite/metabase/metabasetest"
 	"storj.io/storj/satellite/metainfo"
+	"storj.io/storj/shared/dbutil/txutil"
 	"storj.io/storj/shared/tagsql"
 )
 
@@ -2294,7 +2295,7 @@ func TestCommitObject_Encoding(t *testing.T) {
 		// CommitObject selects one of two code paths to insert object data.
 		// One of them updates the pending object at the specified location if it exists.
 		// The other inserts a new object at the location, completely overwriting any existing one.
-		// See the implementations of (TransactionAdapter).finalizeObjectCommit.
+		// See the implementations of (TransactionAdapter).enqueueObjectCommit.
 
 		t.Run("Commit pending object", func(t *testing.T) {
 			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
@@ -3815,7 +3816,7 @@ func TestConditionalRace(t *testing.T) {
 		ApplicationName:            "satellite-metabase-test",
 		MinPartSize:                config.MinPartSize,
 		MaxNumberOfParts:           config.MaxNumberOfParts,
-		TestingAfterPrecommitQuery: func() { time.Sleep(10 * time.Millisecond) },
+		TestingAfterPrecommitQuery: func(metabase.ObjectStream) { time.Sleep(10 * time.Millisecond) },
 	}, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
 		// race runs the operations at once and returns their errors.
 		race := func(ops ...func() error) []error {
@@ -4181,5 +4182,57 @@ func TestConditionalRace(t *testing.T) {
 				assert.Zero(t, removed, "objects that the deletion removed after a conditional commit")
 			}
 		})
+	})
+}
+
+// TestCommitObjectSegmentDeleted checks that CommitObject doesn't commit an object with the wrong
+// segment offsets when a segment that needs a new offset is deleted after the precommit query.
+func TestCommitObjectSegmentDeleted(t *testing.T) {
+	var config metainfo.Config
+	cfgstruct.Bind(pflag.NewFlagSet("", pflag.PanicOnError), &config, cfgstruct.UseTestDefaults())
+
+	// The databases run in parallel with one config, so each deletion is keyed by its stream ID.
+	var deletes sync.Map
+	metabasetest.RunWithConfig(t, metabase.Config{
+		ApplicationName:  "satellite-metabase-test",
+		MinPartSize:      config.MinPartSize,
+		MaxNumberOfParts: config.MaxNumberOfParts,
+		TestingAfterPrecommitQuery: func(stream metabase.ObjectStream) {
+			if del, ok := deletes.LoadAndDelete(stream.StreamID); ok {
+				del.(func())()
+			}
+		},
+	}, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
+		obj := metabasetest.RandObjectStream()
+		// The segments are at plain offset 0, so the second's offset changes at commit.
+		metabasetest.CreatePendingObject(ctx, t, db, obj, 2)
+
+		rawDB := db.ChooseAdapter(obj.ProjectID).(interface{ UnderlyingDB() tagsql.DB }).UnderlyingDB()
+		query := `DELETE FROM segments WHERE stream_id = $1 AND position = $2`
+		if rawDB.Name() == tagsql.TiDBName {
+			query = `DELETE FROM segments WHERE stream_id = ? AND position = ?`
+		}
+		deletes.Store(obj.StreamID, func() {
+			_, err := rawDB.ExecContext(ctx, query, obj.StreamID, int64(metabase.SegmentPosition{Index: 1}.Encode()))
+			require.NoError(t, err)
+		})
+
+		_, err := db.CommitObject(ctx, metabase.CommitObject{ObjectStream: obj})
+
+		objects, listErr := db.TestingAllObjects(ctx)
+		require.NoError(t, listErr)
+		require.Len(t, objects, 1)
+		if rawDB.Name() == tagsql.CockroachName {
+			// CockroachDB retries the transaction, which then commits the remaining segment.
+			require.NoError(t, err)
+			require.Equal(t, metabase.CommittedUnversioned, objects[0].Status)
+			require.EqualValues(t, 1, objects[0].SegmentCount)
+			return
+		}
+
+		var countErr *txutil.AffectedCountError
+		require.ErrorAs(t, err, &countErr)
+		require.Equal(t, txutil.AffectedCountError{Desc: "commit segment offsets update", Affected: 0, Expected: 1}, *countErr)
+		require.Equal(t, metabase.Pending, objects[0].Status)
 	})
 }
