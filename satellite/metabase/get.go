@@ -156,6 +156,94 @@ func (t *TiDBAdapter) GetObjectExactVersion(ctx context.Context, opts GetObjectE
 	return object, nil
 }
 
+// GetObjectNullVersion contains arguments necessary for fetching the null version
+// of an object.
+type GetObjectNullVersion struct {
+	ObjectLocation
+}
+
+// Verify verifies get object request fields.
+func (obj *GetObjectNullVersion) Verify() error {
+	return obj.ObjectLocation.Verify()
+}
+
+// GetObjectNullVersion returns object information for the null version.
+func (db *DB) GetObjectNullVersion(ctx context.Context, opts GetObjectNullVersion) (_ Object, err error) {
+	return db.ChooseAdapter(opts.ProjectID).GetObjectNullVersion(ctx, opts)
+}
+
+// GetObjectNullVersion returns object information for the null version.
+func (p *PostgresAdapter) GetObjectNullVersion(ctx context.Context, opts GetObjectNullVersion) (_ Object, err error) {
+	defer mon.Task()(&ctx)(&err)
+
+	if err := opts.Verify(); err != nil {
+		return Object{}, err
+	}
+
+	var raw RawObject
+	err = p.db.QueryRowContext(ctx, `
+		SELECT `+postgresObjectColumns()+`
+		FROM objects
+		WHERE
+			(project_id, bucket_name, object_key) = ($1, $2, $3) AND
+			version > 0 AND
+			status IN `+statusesUnversioned+` AND
+			(expires_at IS NULL OR expires_at > now())
+		ORDER BY version DESC
+		LIMIT 1`,
+		opts.ProjectID, opts.BucketName, opts.ObjectKey).
+		Scan(postgresObjectScan(&raw)...)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Object{}, ErrObjectNotFound.Wrap(Error.Wrap(err))
+		}
+		return Object{}, Error.New("unable to query object status: %w", err)
+	}
+
+	object := Object(raw)
+	if err = object.Retention.Verify(); err != nil {
+		return Object{}, Error.Wrap(err)
+	}
+
+	return object, nil
+}
+
+// GetObjectNullVersion returns object information for the null version.
+func (t *TiDBAdapter) GetObjectNullVersion(ctx context.Context, opts GetObjectNullVersion) (_ Object, err error) {
+	defer mon.Task()(&ctx)(&err)
+
+	if err := opts.Verify(); err != nil {
+		return Object{}, err
+	}
+
+	var raw RawObject
+	err = t.db.Prepared(tagsql.Statement(`
+		SELECT `+postgresObjectColumns()+`
+		FROM objects
+		WHERE
+			(project_id, bucket_name, object_key) = (?, ?, ?) AND
+			version > 0 AND
+			status IN `+statusesUnversioned+` AND
+			(expires_at IS NULL OR expires_at > NOW(6))
+		ORDER BY version DESC
+		LIMIT 1`)).QueryRowContext(ctx,
+		opts.ProjectID, opts.BucketName, opts.ObjectKey).
+		Scan(postgresObjectScan(&raw)...)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Object{}, ErrObjectNotFound.Wrap(Error.Wrap(err))
+		}
+		return Object{}, Error.New("unable to query object status: %w", err)
+	}
+
+	object := Object(raw)
+	if err = object.Retention.Verify(); err != nil {
+		return Object{}, Error.Wrap(err)
+	}
+
+	return object, nil
+}
+
 // GetObjectLastCommitted contains arguments necessary for fetching
 // an object information for last committed version.
 type GetObjectLastCommitted struct {
