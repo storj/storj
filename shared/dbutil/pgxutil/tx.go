@@ -112,7 +112,6 @@ func (tx *Tx) SendBatch(ctx context.Context, batch *pgx.Batch, read func(pgx.Bat
 
 	begins := !tx.started
 	pending, checks := tx.pending, tx.checks
-	tx.pending, tx.checks = pgx.Batch{}, nil
 
 	var full pgx.Batch
 	if begins {
@@ -122,6 +121,9 @@ func (tx *Tx) SendBatch(ctx context.Context, batch *pgx.Batch, read func(pgx.Bat
 	full.QueuedQueries = append(full.QueuedQueries, batch.QueuedQueries...)
 
 	return rawConn(ctx, tx.conn, func(conn *pgx.Conn) (err error) {
+		// The writes leave the queue only once they're sent, so that a connection that can't be
+		// used keeps them, and the commit fails rather than commit without them.
+		tx.pending, tx.checks = pgx.Batch{}, nil
 		results := conn.SendBatch(ctx, &full)
 		defer func() {
 			// Close repeats the error of a failed statement.

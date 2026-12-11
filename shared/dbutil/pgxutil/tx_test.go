@@ -160,6 +160,22 @@ func TestWithTx(t *testing.T) {
 			}
 		})
 
+		t.Run("queued writes aren't dropped when sending fails", func(t *testing.T) {
+			err := pgxutil.WithTx(ctx, db.DB, func(ctx context.Context, tx *pgxutil.Tx) error {
+				tx.EnqueueExec(`INSERT INTO items VALUES (12, 'twelve')`)
+				require.NoError(t, pgxutil.CloseConn(tx))
+				_, err := tx.ExecContext(ctx, `INSERT INTO items VALUES (13, 'thirteen')`)
+				require.Error(t, err)
+				// fn ignores the error, but the transaction must not commit without the write.
+				return nil
+			})
+			require.Error(t, err)
+
+			var n int
+			require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM items WHERE id IN (12, 13)`).Scan(&n))
+			require.Zero(t, n)
+		})
+
 		t.Run("failed begin fails the transaction", func(t *testing.T) {
 			err := pgxutil.WithTx(ctx, db.DB, func(ctx context.Context, tx *pgxutil.Tx) error {
 				canceled, cancel := context.WithCancel(ctx)
