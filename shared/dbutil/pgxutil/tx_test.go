@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
+	"github.com/zeebo/errs"
 	"go.uber.org/zap/zaptest"
 
 	"storj.io/common/testcontext"
@@ -173,6 +174,21 @@ func TestWithTx(t *testing.T) {
 
 			var n int
 			require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM items WHERE id IN (12, 13)`).Scan(&n))
+			require.Zero(t, n)
+		})
+
+		t.Run("fn's error is kept when it carries the failed writes", func(t *testing.T) {
+			errClass := errs.Class("fn")
+			err := pgxutil.WithTx(ctx, db.DB, func(ctx context.Context, tx *pgxutil.Tx) error {
+				tx.EnqueueExec(`INSERT INTO items VALUES (1, 'duplicate')`)
+				_, err := tx.ExecContext(ctx, `INSERT INTO items VALUES (31, 'thirty-one')`)
+				return errClass.Wrap(err)
+			})
+			requireUniqueViolation(t, err)
+			require.True(t, errClass.Has(err), err)
+
+			var n int
+			require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM items WHERE id = 31`).Scan(&n))
 			require.Zero(t, n)
 		})
 

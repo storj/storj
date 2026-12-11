@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
+	"github.com/zeebo/errs"
 
 	"storj.io/common/testcontext"
 	"storj.io/storj/shared/dbutil/dbtest"
@@ -995,4 +996,47 @@ func TestWithTx_StaleGuard(t *testing.T) {
 	var countErr *txutil.AffectedCountError
 	require.NotErrorAs(t, err, &countErr)
 	require.True(t, tidbutil.IsInvalidSyntax(err), err)
+}
+
+// TestWithTx_FnErrorKept checks that WithTx returns fn's error, with what fn wrapped around it,
+// when it carries the error of the statement that carried the queued writes.
+func TestWithTx_FnErrorKept(t *testing.T) {
+	connstr, _, _ := strings.Cut(dbtest.PickTiDB(t), "!!master=")
+
+	ctx := testcontext.New(t)
+
+	testDB, err := tidbutil.OpenUnique(ctx, connstr, "batchtx_fnerr")
+	require.NoError(t, err)
+	defer ctx.Check(testDB.Close)
+
+	_, err = testDB.DB.ExecContext(ctx, `CREATE TABLE t (id INT PRIMARY KEY)`)
+	require.NoError(t, err)
+	_, err = testDB.DB.ExecContext(ctx, `INSERT INTO t (id) VALUES (1)`)
+	require.NoError(t, err)
+
+	errClass := errs.Class("fn")
+	for _, tc := range []struct {
+		name   string
+		queued string
+		exec   string
+	}{
+		{name: "statement fails", queued: `INSERT INTO t (id) VALUES (2)`, exec: `INSERT INTO t (id) VALUES (1)`},
+		{name: "queued write fails", queued: `INSERT INTO t (id) VALUES (1)`, exec: `INSERT INTO t (id) VALUES (3)`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tidbutil.WithTx(ctx, testDB.DB, func(ctx context.Context, tx *tidbutil.Tx) error {
+				tx.EnqueueExec(tc.queued)
+				_, err := tx.ExecContext(ctx, tc.exec)
+				return errClass.Wrap(err)
+			})
+			var mysqlErr *mysql.MySQLError
+			require.ErrorAs(t, err, &mysqlErr)
+			require.EqualValues(t, 1062, mysqlErr.Number)
+			require.True(t, errClass.Has(err), err)
+
+			var n int
+			require.NoError(t, testDB.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM t`).Scan(&n))
+			require.Equal(t, 1, n)
+		})
+	}
 }

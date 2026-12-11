@@ -729,9 +729,9 @@ func runTxOnce(ctx context.Context, db tagsql.DB, prelude string, fn func(ctx co
 	}()
 
 	fnErr := fn(ctx, tx)
-	if tx.err != nil {
-		// Report only the failed writes, since fn's error follows from them, such as a canceled
-		// query that callers would otherwise see as canceled.
+	if tx.err != nil && !errors.Is(fnErr, tx.err) {
+		// Report the failed writes, unless fn returned their error, since fn's error follows from
+		// them, such as a canceled query that callers would otherwise see as canceled.
 		fnErr = tx.err
 	}
 	if fnErr != nil {

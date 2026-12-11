@@ -280,9 +280,9 @@ func runTxOnce(ctx context.Context, db tagsql.DB, fn func(ctx context.Context, t
 
 	tx := &Tx{name: db.Name(), conn: conn}
 	err = fn(ctx, tx)
-	if tx.err != nil {
-		// Report only the failed BEGIN or writes, since fn's error follows from them, such as a
-		// canceled query that callers would otherwise see as canceled.
+	if tx.err != nil && !errors.Is(err, tx.err) {
+		// Report the failed BEGIN or writes, unless fn returned their error, since fn's error
+		// follows from them, such as a canceled query that callers would otherwise see as canceled.
 		return errs.Combine(tx.err, tx.rollback(ctx))
 	}
 	if err != nil {
