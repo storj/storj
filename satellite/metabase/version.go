@@ -5,6 +5,14 @@ package metabase
 
 import (
 	"context"
+	"errors"
+	"math/rand/v2"
+	"time"
+
+	pgxerrcode "github.com/jackc/pgerrcode"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"storj.io/common/sync2"
 )
 
 const (
@@ -50,6 +58,34 @@ const (
 	tidbMaxSegmentBatch = 5000
 )
 
+// retryLostVersion runs fn again, a bounded number of times, while lost reports that it failed
+// because a concurrent writer took the version that it computed.
+func retryLostVersion(ctx context.Context, event string, lost func(error) bool, fn func(ctx context.Context) error) (err error) {
+	const maxAttempts = 10
+	for attempt := 1; ; attempt++ {
+		err = fn(ctx)
+		if err == nil || !lost(err) || ctx.Err() != nil || attempt == maxAttempts {
+			return err
+		}
+		mon.Event(event)
+		// Every loss means another writer committed at the contended location,
+		// but the concurrent losers all recompute the same next version and can
+		// keep colliding in lockstep; jittered backoff spreads them out.
+		if !sync2.Sleep(ctx, time.Duration(rand.Int64N(int64(time.Millisecond)<<min(attempt-1, 5)))) {
+			return err
+		}
+	}
+}
+
+// postgresRetryVersionConflict runs fn again when a write that it makes at the location's next
+// version fails because a concurrent write took that version first.
+func postgresRetryVersionConflict(ctx context.Context, fn func(ctx context.Context) error) error {
+	return retryLostVersion(ctx, "postgres_version_conflict_retry", func(err error) bool {
+		var pgErr *pgconn.PgError
+		return errors.As(err, &pgErr) && pgErr.Code == pgxerrcode.UniqueViolation && pgErr.ConstraintName == "objects_pkey"
+	}, fn)
+}
+
 // retryVersionConflict re-runs fn when it fails with a database specific
 // version conflict error. Writes that place an object at a freshly computed
 // version can race with a concurrent writer at the same location; fn must
@@ -57,7 +93,9 @@ const (
 // such a version race, so that re-running fn recomputes the version and
 // converges.
 func retryVersionConflict(ctx context.Context, fn func(ctx context.Context) error) error {
-	return tidbRetryVersionConflict(ctx, fn)
+	return tidbRetryVersionConflict(ctx, func(ctx context.Context) error {
+		return postgresRetryVersionConflict(ctx, fn)
+	})
 }
 
 // generateVersion generates the SQL snippet to get a new version for an object,

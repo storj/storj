@@ -5,11 +5,8 @@ package metabase
 
 import (
 	"context"
-	"math/rand/v2"
 	"strings"
-	"time"
 
-	"storj.io/common/sync2"
 	"storj.io/storj/shared/dbutil/tidbutil"
 )
 
@@ -23,22 +20,10 @@ import (
 // primary key collision can solely be caused by such a version race, so that
 // re-running fn recomputes the version and converges. It is a no-op wrapper
 // for other databases, which never return MySQL error codes.
-func tidbRetryVersionConflict(ctx context.Context, fn func(ctx context.Context) error) (err error) {
-	const maxAttempts = 10
-	for attempt := range maxAttempts {
-		err = fn(ctx)
-		if err == nil || tidbutil.IsAfterCommit(err) || !tidbutil.IsDuplicateEntry(err) || ctx.Err() != nil {
-			return err
-		}
-		mon.Event("tidb_version_conflict_retry")
-		// Every loss means another writer committed at the contended location,
-		// but the concurrent losers all recompute the same next version and can
-		// keep colliding in lockstep; jittered backoff spreads them out.
-		if !sync2.Sleep(ctx, time.Duration(rand.Int64N(int64(time.Millisecond)<<min(attempt, 5)))) {
-			return err
-		}
-	}
-	return err
+func tidbRetryVersionConflict(ctx context.Context, fn func(ctx context.Context) error) error {
+	return retryLostVersion(ctx, "tidb_version_conflict_retry", func(err error) bool {
+		return !tidbutil.IsAfterCommit(err) && tidbutil.IsDuplicateEntry(err)
+	}, fn)
 }
 
 // tidbInsertValuesClause returns the "(<col1>, ...) VALUES (?,?,...),(?,?,...),..."

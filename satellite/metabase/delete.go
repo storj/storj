@@ -1141,7 +1141,7 @@ func (db *DB) deleteObjectLastCommittedInTx(ctx context.Context, opts DeleteObje
 	if conditional {
 		transactionTag = "delete-object-last-committed-if-match"
 	}
-	// On TiDB a concurrent writer can take the computed version between the
+	// A concurrent writer can take the computed version between the
 	// precommit query and the marker insert; retrying the transaction
 	// recomputes the version.
 	err = retryVersionConflict(ctx, func(ctx context.Context) error {
@@ -1171,7 +1171,8 @@ func (p *PostgresAdapter) DeleteObjectLastCommittedVersioned(ctx context.Context
 	deleted.StreamID = deleterMarkerStreamID
 	deleted.Status = DeleteMarkerVersioned
 
-	err = p.queryLocked(ctx, opts.ObjectLocation, false, `
+	err = postgresRetryVersionConflict(ctx, func(ctx context.Context) error {
+		return p.queryLocked(ctx, opts.ObjectLocation, false, `
 			INSERT INTO objects (
 				project_id, bucket_name, object_key, version, stream_id,
 				status,
@@ -1184,10 +1185,11 @@ func (p *PostgresAdapter) DeleteObjectLastCommittedVersioned(ctx context.Context
 				NULL
 			RETURNING version, created_at
 		`, []any{opts.ProjectID, opts.BucketName, opts.ObjectKey, deleterMarkerStreamID}, func(rows tagsql.Rows) error {
-		if !rows.Next() {
-			return sql.ErrNoRows
-		}
-		return rows.Scan(&deleted.Version, &deleted.CreatedAt)
+			if !rows.Next() {
+				return sql.ErrNoRows
+			}
+			return rows.Scan(&deleted.Version, &deleted.CreatedAt)
+		})
 	})
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

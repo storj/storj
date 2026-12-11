@@ -364,7 +364,7 @@ func (db *DB) FinishMoveObject(ctx context.Context, opts FinishMoveObject) (err 
 		}
 		return nil
 	}
-	// On TiDB a concurrent writer can take the computed version between the
+	// A concurrent writer can take the computed version between the
 	// precommit query and the object write; retrying the transaction
 	// recomputes the version.
 	err = retryVersionConflict(ctx, func(ctx context.Context) error {

@@ -11,41 +11,33 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 
+	"storj.io/common/sync2"
 	"storj.io/common/testcontext"
 	"storj.io/common/testrand"
 	"storj.io/storj/satellite/metabase"
 	"storj.io/storj/satellite/metabase/metabasetest"
 	"storj.io/storj/shared/dbutil"
+	"storj.io/storj/shared/tagsql"
 )
 
 // TestVersionConflictConcurrency exercises the operations that compute the
-// next object version and insert it in a single statement. On TiDB two
-// concurrent computations can pick the same version and the losing insert
-// fails with a duplicate primary key error unless it is retried.
+// next object version. Two concurrent computations can pick the same version,
+// and the losing write fails with a duplicate primary key error unless it is
+// retried.
 func TestVersionConflictConcurrency(t *testing.T) {
 	metabasetest.Run(t, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
-		if db.Implementation() != dbutil.TiDB {
-			t.Skip("regression test for the TiDB adapter's version conflict retry")
+		if db.Implementation() == dbutil.Cockroach {
+			t.Skip("CockroachDB's transactions are serializable, and this much contention exceeds their retries")
 		}
 
 		const workers = 8
 
-		t.Run("BeginObjectNextVersion", func(t *testing.T) {
-			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
-
-			obj := metabasetest.RandObjectStream()
+		concurrently := func(t *testing.T, iterations int, fn func(worker, iteration int) error) {
 			var group errgroup.Group
-			for w := 0; w < workers; w++ {
+			for w := range workers {
 				group.Go(func() error {
-					for i := 0; i < 5; i++ {
-						stream := obj
-						stream.Version = metabase.NextVersion
-						stream.StreamID = testrand.UUID()
-						_, err := db.BeginObjectNextVersion(ctx, metabase.BeginObjectNextVersion{
-							ObjectStream: stream,
-							Encryption:   metabasetest.DefaultEncryption,
-						})
-						if err != nil {
+					for i := range iterations {
+						if err := fn(w, i); err != nil {
 							return err
 						}
 					}
@@ -53,6 +45,22 @@ func TestVersionConflictConcurrency(t *testing.T) {
 				})
 			}
 			require.NoError(t, group.Wait())
+		}
+
+		t.Run("BeginObjectNextVersion", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			obj := metabasetest.RandObjectStream()
+			concurrently(t, 5, func(int, int) error {
+				stream := obj
+				stream.Version = metabase.NextVersion
+				stream.StreamID = testrand.UUID()
+				_, err := db.BeginObjectNextVersion(ctx, metabase.BeginObjectNextVersion{
+					ObjectStream: stream,
+					Encryption:   metabasetest.DefaultEncryption,
+				})
+				return err
+			})
 		})
 
 		t.Run("DeleteObjectLastCommittedVersioned", func(t *testing.T) {
@@ -60,22 +68,13 @@ func TestVersionConflictConcurrency(t *testing.T) {
 
 			stream := metabasetest.RandObjectStream()
 			location := stream.Location()
-			var group errgroup.Group
-			for w := 0; w < workers; w++ {
-				group.Go(func() error {
-					for i := 0; i < 5; i++ {
-						_, err := db.DeleteObjectLastCommitted(ctx, metabase.DeleteObjectLastCommitted{
-							ObjectLocation: location,
-							Versioned:      true,
-						})
-						if err != nil {
-							return err
-						}
-					}
-					return nil
+			concurrently(t, 5, func(int, int) error {
+				_, err := db.DeleteObjectLastCommitted(ctx, metabase.DeleteObjectLastCommitted{
+					ObjectLocation: location,
+					Versioned:      true,
 				})
-			}
-			require.NoError(t, group.Wait())
+				return err
+			})
 		})
 
 		t.Run("FinishCopyObject", func(t *testing.T) {
@@ -83,25 +82,169 @@ func TestVersionConflictConcurrency(t *testing.T) {
 
 			source := metabasetest.CreateObject(ctx, t, db, metabasetest.RandObjectStream(), 0)
 			target := metabasetest.RandObjectStream()
-			var group errgroup.Group
-			for w := 0; w < workers; w++ {
-				group.Go(func() error {
-					for i := 0; i < 3; i++ {
-						_, err := db.FinishCopyObject(ctx, metabase.FinishCopyObject{
-							ObjectStream:          source.ObjectStream,
-							NewBucket:             target.BucketName,
-							NewEncryptedObjectKey: target.ObjectKey,
-							NewStreamID:           testrand.UUID(),
-							NewVersioned:          true,
-						})
-						if err != nil {
-							return err
-						}
-					}
-					return nil
+			concurrently(t, 3, func(int, int) error {
+				_, err := db.FinishCopyObject(ctx, metabase.FinishCopyObject{
+					ObjectStream:          source.ObjectStream,
+					NewBucket:             target.BucketName,
+					NewEncryptedObjectKey: target.ObjectKey,
+					NewStreamID:           testrand.UUID(),
+					NewVersioned:          true,
 				})
+				return err
+			})
+		})
+
+		t.Run("FinishMoveObject", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			const iterations = 3
+			target := metabasetest.RandObjectStream()
+			var sources [workers][iterations]metabase.Object
+			for w := range workers {
+				for i := range iterations {
+					source := metabasetest.RandObjectStream()
+					source.ProjectID = target.ProjectID
+					sources[w][i] = metabasetest.CreateObject(ctx, t, db, source, 0)
+				}
 			}
-			require.NoError(t, group.Wait())
+			concurrently(t, iterations, func(w, i int) error {
+				return db.FinishMoveObject(ctx, metabase.FinishMoveObject{
+					ObjectStream:          sources[w][i].ObjectStream,
+					NewBucket:             target.BucketName,
+					NewEncryptedObjectKey: target.ObjectKey,
+					NewVersioned:          true,
+				})
+			})
+		})
+	})
+}
+
+// TestNextVersionRace checks that writes that insert an object at the location's next version
+// succeed when a concurrent transaction takes that version first.
+func TestNextVersionRace(t *testing.T) {
+	metabasetest.Run(t, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
+		if db.Implementation() != dbutil.Postgres {
+			t.Skip("uses Postgres lock views, and TestVersionConflictConcurrency covers the other databases")
+		}
+		rawDB := db.ChooseAdapter(testrand.UUID()).(interface{ UnderlyingDB() tagsql.DB }).UnderlyingDB()
+
+		// race runs write while a transaction holds an uncommitted object at the next version of
+		// loc, so that write computes the same version, and commits the transaction once write
+		// waits for it.
+		race := func(t *testing.T, loc metabase.ObjectLocation, write func() error) {
+			var writeErr error
+			var written sync2.Fence
+			wait := func() {}
+			tx, err := rawDB.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			// Roll back before waiting, since the write waits for the transaction.
+			defer func() {
+				_ = tx.Rollback()
+				wait()
+			}()
+
+			var pid int
+			require.NoError(t, tx.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pid))
+			_, err = tx.ExecContext(ctx, `
+				INSERT INTO objects (project_id, bucket_name, object_key, version, stream_id)
+				SELECT $1, $2, $3, coalesce(max(version), 0) + 1, $4
+				FROM objects
+				WHERE (project_id, bucket_name, object_key) = ($1, $2, $3)
+			`, loc.ProjectID, loc.BucketName, loc.ObjectKey, testrand.UUID())
+			require.NoError(t, err)
+
+			wait = sync2.Go(func() {
+				defer written.Release()
+				writeErr = write()
+			})
+			for {
+				var blocked bool
+				require.NoError(t, rawDB.QueryRowContext(ctx, `
+					SELECT EXISTS (SELECT FROM pg_stat_activity WHERE $1::INT4 = ANY(pg_blocking_pids(pid)))
+				`, pid).Scan(&blocked))
+				if blocked {
+					break
+				}
+				if written.Released() {
+					require.Fail(t, "the write didn't wait for the transaction", "write error: %v", writeErr)
+				}
+				require.True(t, sync2.Sleep(ctx, time.Millisecond))
+			}
+			require.NoError(t, tx.Commit())
+			wait()
+			require.NoError(t, writeErr)
+		}
+
+		t.Run("BeginObjectNextVersion", func(t *testing.T) {
+			obj := metabasetest.RandObjectStream()
+			race(t, obj.Location(), func() error {
+				obj.Version = metabase.NextVersion
+				_, err := db.BeginObjectNextVersion(ctx, metabase.BeginObjectNextVersion{
+					ObjectStream: obj,
+					Encryption:   metabasetest.DefaultEncryption,
+				})
+				return err
+			})
+		})
+
+		t.Run("DeleteObjectLastCommittedVersioned", func(t *testing.T) {
+			obj := metabasetest.RandObjectStream()
+			loc := obj.Location()
+			race(t, loc, func() error {
+				_, err := db.DeleteObjectLastCommitted(ctx, metabase.DeleteObjectLastCommitted{
+					ObjectLocation: loc,
+					Versioned:      true,
+				})
+				return err
+			})
+		})
+
+		t.Run("DeleteObjectLastCommittedSuspended", func(t *testing.T) {
+			obj := metabasetest.CreateObject(ctx, t, db, metabasetest.RandObjectStream(), 0)
+			loc := obj.Location()
+			race(t, loc, func() error {
+				_, err := db.DeleteObjectLastCommitted(ctx, metabase.DeleteObjectLastCommitted{
+					ObjectLocation: loc,
+					Suspended:      true,
+				})
+				return err
+			})
+		})
+
+		t.Run("FinishCopyObject", func(t *testing.T) {
+			source := metabasetest.CreateObject(ctx, t, db, metabasetest.RandObjectStream(), 0)
+			destination := metabase.ObjectLocation{
+				ProjectID:  source.ProjectID,
+				BucketName: source.BucketName,
+				ObjectKey:  source.ObjectKey + "-copy",
+			}
+			race(t, destination, func() error {
+				_, err := db.FinishCopyObject(ctx, metabase.FinishCopyObject{
+					ObjectStream:          source.ObjectStream,
+					NewBucket:             destination.BucketName,
+					NewEncryptedObjectKey: destination.ObjectKey,
+					NewStreamID:           testrand.UUID(),
+					NewVersioned:          true,
+				})
+				return err
+			})
+		})
+
+		t.Run("FinishMoveObject", func(t *testing.T) {
+			source := metabasetest.CreateObject(ctx, t, db, metabasetest.RandObjectStream(), 0)
+			destination := metabase.ObjectLocation{
+				ProjectID:  source.ProjectID,
+				BucketName: source.BucketName,
+				ObjectKey:  source.ObjectKey + "-moved",
+			}
+			race(t, destination, func() error {
+				return db.FinishMoveObject(ctx, metabase.FinishMoveObject{
+					ObjectStream:          source.ObjectStream,
+					NewBucket:             destination.BucketName,
+					NewEncryptedObjectKey: destination.ObjectKey,
+					NewVersioned:          true,
+				})
+			})
 		})
 	})
 }

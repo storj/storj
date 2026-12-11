@@ -399,7 +399,7 @@ func (db *DB) FinishCopyObject(ctx context.Context, opts FinishCopyObject) (obje
 			Object:  &insertedObject,
 		})
 	}
-	// On TiDB a concurrent writer (e.g. another copy inserting its pending
+	// A concurrent writer (e.g. another copy inserting its pending
 	// object) can take the computed version between the precommit query and
 	// the object write; retrying the transaction recomputes the version.
 	err = retryVersionConflict(ctx, func(ctx context.Context) error {
@@ -572,6 +572,14 @@ func (p *PostgresAdapter) finalizeSegmentsCopy(ctx context.Context, opts FinishC
 }
 
 func (p *PostgresAdapter) insertPendingCopyObject(ctx context.Context, opts FinishCopyObject, sourceObject Object, encryptedUserData EncryptedUserData) (newObject Object, err error) {
+	err = postgresRetryVersionConflict(ctx, func(ctx context.Context) (err error) {
+		newObject, err = p.insertPendingCopyObjectOnce(ctx, opts, sourceObject, encryptedUserData)
+		return err
+	})
+	return newObject, err
+}
+
+func (p *PostgresAdapter) insertPendingCopyObjectOnce(ctx context.Context, opts FinishCopyObject, sourceObject Object, encryptedUserData EncryptedUserData) (newObject Object, err error) {
 	// TODO we need to handle metadata correctly (copy from original object or replace)
 
 	zombieDeletionDeadline := time.Now().Add(defaultZombieDeletionCopyObjectPeriod)

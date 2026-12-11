@@ -103,7 +103,11 @@ func beginObjectNextVersion(ctx context.Context, adapterFunc func(context.Contex
 
 // BeginObjectNextVersion adds a pending object to the database, with automatically assigned version.
 func (p *PostgresAdapter) BeginObjectNextVersion(ctx context.Context, opts BeginObjectNextVersion) (object Object, err error) {
-	return beginObjectNextVersion(ctx, p.beginObjectNextVersion, opts)
+	return beginObjectNextVersion(ctx, func(ctx context.Context, opts BeginObjectNextVersion, object *Object) error {
+		return postgresRetryVersionConflict(ctx, func(ctx context.Context) error {
+			return p.beginObjectNextVersion(ctx, opts, object)
+		})
+	}, opts)
 }
 
 // BeginObjectNextVersion adds a pending object to the database, with automatically assigned version.
