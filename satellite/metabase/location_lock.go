@@ -28,9 +28,11 @@ import (
 // meantime. A statement that runs after the lock is taken reads what the previous holders
 // committed.
 //
-// Conditional writes take the lock exclusively, and other writes take it shared: a conditional
-// write waits for the writes in progress and makes later ones wait for it, so that none commits
-// between its check and its write, but writes without a condition don't wait for each other.
+// Conditional writes and writes that replace the unversioned object take the lock exclusively, and
+// other writes take it shared: such a write waits for the writes in progress and makes later ones
+// wait for it, so that none commits between its check and its write, and two writes can't both
+// replace the same unversioned object. Versioned writes without a condition don't wait for each
+// other.
 //
 // CockroachDB's transactions are serializable, which already makes such writes conflict.
 //

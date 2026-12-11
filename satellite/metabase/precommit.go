@@ -242,7 +242,8 @@ func (ptx *postgresTransactionAdapter) precommitLead(opts PrecommitQuery, info *
 	}
 	if ptx.postgresAdapter.locksLocations() {
 		locs := append([]ObjectLocation{opts.ObjectStream.Location()}, opts.AlsoLock...)
-		from, lockArgs := postgresLockLocationsFrom(locationLockKeys(locs...), opts.Conditional)
+		exclusive := opts.Conditional || opts.Unversioned || opts.FullUnversioned
+		from, lockArgs := postgresLockLocationsFrom(locationLockKeys(locs...), exclusive)
 		query.Statement += from
 		query.Args = lockArgs
 	}

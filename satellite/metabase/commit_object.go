@@ -50,7 +50,7 @@ type commitObjectTransactionAdapter interface {
 
 	precommitInsertObject(ctx context.Context, object *Object, segments []*Segment) (err error)
 
-	precommitInsertOrUpdateObject(ctx context.Context, object *Object, segments []*Segment) (err error)
+	precommitInsertInlineObject(ctx context.Context, opts insertInlineObject) (err error)
 
 	// precommitEnqueueDeleteExactObject queues a delete of the exact object and its segments,
 	// which is sent with the transaction's next statement or COMMIT. It doesn't check object lock.
@@ -363,7 +363,7 @@ func commitObject(ctx context.Context, mainAdapter Adapter, opts CommitObject) (
 		})
 		return nil
 	}
-	// On TiDB a concurrent writer (e.g. BeginObject) can take the computed
+	// A concurrent writer (e.g. BeginObject) can take the computed
 	// version between the precommit query and the object write; retrying the
 	// transaction recomputes the version.
 	err = retryVersionConflict(ctx, func(ctx context.Context) error {
@@ -460,7 +460,13 @@ func (ptx *postgresTransactionAdapter) enqueueObjectCommit(opts finalizeObjectCo
 		return
 	}
 
-	ptx.tx.EnqueueExec(postgresObjectInsertOrUpdateQuery(), postgresObjectArguments((*RawObject)(object))...)
+	// Replace only the reused unversioned object, so a commit that loses a version race fails and
+	// is retried instead of overwriting the winner.
+	query := postgresObjectInsertQuery()
+	if opts.ReusedPreviousObject {
+		query = postgresObjectInsertOrUpdateQuery()
+	}
+	ptx.tx.EnqueueExec(query, postgresObjectArguments((*RawObject)(object))...)
 
 	if opts.HasPendingObject {
 		ptx.tx.EnqueueExec(`
@@ -539,7 +545,13 @@ func (tx *tidbTransactionAdapter) enqueueObjectCommit(opts finalizeObjectCommit)
 		return
 	}
 
-	tx.tx.EnqueueExec(tidbObjectInsertOrUpdateQuery(), tidbInsertOrUpdateObjectArgs((*RawObject)(object))...)
+	// Replace only the reused unversioned object, so a commit that loses a version race fails and
+	// is retried instead of overwriting the winner.
+	query := tidbObjectInsertQuery()
+	if opts.ReusedPreviousObject {
+		query = tidbObjectInsertOrUpdateQuery()
+	}
+	tx.tx.EnqueueExec(query, tidbInsertOrUpdateObjectArgs((*RawObject)(object))...)
 
 	if opts.HasPendingObject {
 		tx.tx.EnqueueExec(`
@@ -805,20 +817,24 @@ func commitInlineObject(ctx context.Context, mainAdapter Adapter, opts CommitInl
 			}
 		}
 
-		return adapter.precommitInsertOrUpdateObject(ctx, &object, []*Segment{{
-			StreamID:          opts.StreamID,
-			Position:          opts.CommitInlineSegment.Position,
-			CreatedAt:         now,
-			ExpiresAt:         opts.ExpiresAt,
-			EncryptedKey:      opts.CommitInlineSegment.EncryptedKey,
-			EncryptedKeyNonce: opts.CommitInlineSegment.EncryptedKeyNonce,
-			EncryptedETag:     opts.CommitInlineSegment.EncryptedETag,
-			PlainSize:         opts.CommitInlineSegment.PlainSize,
-			EncryptedSize:     int32(len(opts.CommitInlineSegment.InlineData)),
-			InlineData:        opts.CommitInlineSegment.InlineData,
-		}})
+		return adapter.precommitInsertInlineObject(ctx, insertInlineObject{
+			Object:               &object,
+			ReusedPreviousObject: reusePreviousObject,
+			Segments: []*Segment{{
+				StreamID:          opts.StreamID,
+				Position:          opts.CommitInlineSegment.Position,
+				CreatedAt:         now,
+				ExpiresAt:         opts.ExpiresAt,
+				EncryptedKey:      opts.CommitInlineSegment.EncryptedKey,
+				EncryptedKeyNonce: opts.CommitInlineSegment.EncryptedKeyNonce,
+				EncryptedETag:     opts.CommitInlineSegment.EncryptedETag,
+				PlainSize:         opts.CommitInlineSegment.PlainSize,
+				EncryptedSize:     int32(len(opts.CommitInlineSegment.InlineData)),
+				InlineData:        opts.CommitInlineSegment.InlineData,
+			}},
+		})
 	}
-	// On TiDB a concurrent writer can take the computed version between the
+	// A concurrent writer can take the computed version between the
 	// precommit query and the object write; retrying the transaction
 	// recomputes the version.
 	err = retryVersionConflict(ctx, func(ctx context.Context) error {
@@ -956,16 +972,29 @@ func (ptx *postgresTransactionAdapter) precommitInsertObject(ctx context.Context
 	return nil
 }
 
-func (ptx *postgresTransactionAdapter) precommitInsertOrUpdateObject(ctx context.Context, object *Object, segments []*Segment) (err error) {
+// insertInlineObject is a committed inline object to insert with its segments.
+type insertInlineObject struct {
+	Object   *Object
+	Segments []*Segment
+	// ReusedPreviousObject is true when Object.Version was taken from an existing unversioned
+	// committed object, which the insert replaces.
+	ReusedPreviousObject bool
+}
+
+func (ptx *postgresTransactionAdapter) precommitInsertInlineObject(ctx context.Context, opts insertInlineObject) (err error) {
 	defer mon.Task()(&ctx)(&err)
 
-	insertSegments, err := postgresInsertSegmentsQuery(segments)
+	insertSegments, err := postgresInsertSegmentsQuery(opts.Segments)
 	if err != nil {
 		return err
 	}
+	query := postgresObjectInsertQuery()
+	if opts.ReusedPreviousObject {
+		query = postgresObjectInsertOrUpdateQuery()
+	}
 	err = dx.Do(ctx, ptx.tx, insertSegments, dx.Query{
-		Statement: postgresObjectInsertOrUpdateQuery(),
-		Args:      postgresObjectArguments((*RawObject)(object)),
+		Statement: query,
+		Args:      postgresObjectArguments((*RawObject)(opts.Object)),
 	})
 	if err != nil {
 		return Error.New("unable to insert or update object: %w", err)
@@ -1029,22 +1058,26 @@ func (tx *tidbTransactionAdapter) precommitInsertObject(ctx context.Context, obj
 	return nil
 }
 
-func (tx *tidbTransactionAdapter) precommitInsertOrUpdateObject(ctx context.Context, object *Object, segments []*Segment) (err error) {
+func (tx *tidbTransactionAdapter) precommitInsertInlineObject(ctx context.Context, opts insertInlineObject) (err error) {
 	defer mon.Task()(&ctx)(&err)
 
 	if tx.transmitEvent {
 		tx.enqueueBucketEvent(BucketEvent{
 			EventName:      s3event.ObjectCreatedPut.Name(),
-			ObjectStream:   object.ObjectStream,
-			TotalPlainSize: object.TotalPlainSize,
+			ObjectStream:   opts.Object.ObjectStream,
+			TotalPlainSize: opts.Object.TotalPlainSize,
 		})
 	}
 
-	if err := tx.precommitInsertSegments(ctx, segments); err != nil {
+	if err := tx.precommitInsertSegments(ctx, opts.Segments); err != nil {
 		return err
 	}
 
-	if err := tidbInsertOrUpdateObject(ctx, tx.tx, (*RawObject)(object)); err != nil {
+	insert := tidbInsertObject
+	if opts.ReusedPreviousObject {
+		insert = tidbInsertOrUpdateObject
+	}
+	if err := insert(ctx, tx.tx, (*RawObject)(opts.Object)); err != nil {
 		return Error.New("unable to insert or update object: %w", err)
 	}
 

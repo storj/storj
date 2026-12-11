@@ -20,6 +20,23 @@ import (
 	"storj.io/storj/shared/tagsql"
 )
 
+// inlineCommit returns the options to commit a versioned inline object to obj's location.
+func inlineCommit(obj metabase.ObjectStream) metabase.CommitInlineObject {
+	obj.StreamID = testrand.UUID()
+	return metabase.CommitInlineObject{
+		ObjectStream: obj,
+		Encryption:   metabasetest.DefaultEncryption,
+		Versioned:    true,
+		CommitInlineSegment: metabase.CommitInlineSegment{
+			ObjectStream:      obj,
+			EncryptedKey:      testrand.Bytes(32),
+			EncryptedKeyNonce: testrand.Bytes(32),
+			PlainSize:         4,
+			InlineData:        testrand.Bytes(4),
+		},
+	}
+}
+
 // TestVersionConflictConcurrency exercises the operations that compute the
 // next object version. Two concurrent computations can pick the same version,
 // and the losing write fails with a duplicate primary key error unless it is
@@ -75,6 +92,44 @@ func TestVersionConflictConcurrency(t *testing.T) {
 				})
 				return err
 			})
+		})
+
+		t.Run("CommitObjectUnversioned", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			obj := metabasetest.RandObjectStream()
+			concurrently(t, 3, func(int, int) error {
+				stream := obj
+				stream.Version = metabase.NextVersion
+				stream.StreamID = testrand.UUID()
+				pending, err := db.BeginObjectNextVersion(ctx, metabase.BeginObjectNextVersion{
+					ObjectStream: stream,
+					Encryption:   metabasetest.DefaultEncryption,
+				})
+				if err != nil {
+					return err
+				}
+				_, err = db.CommitObject(ctx, metabase.CommitObject{ObjectStream: pending.ObjectStream})
+				return err
+			})
+			objects, err := db.TestingAllObjects(ctx)
+			require.NoError(t, err)
+			require.Len(t, objects, 1)
+			require.Equal(t, metabase.CommittedUnversioned, objects[0].Status)
+		})
+
+		t.Run("CommitInlineObject", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+			const iterations = 5
+			obj := metabasetest.RandObjectStream()
+			concurrently(t, iterations, func(int, int) error {
+				_, err := db.CommitInlineObject(ctx, inlineCommit(obj))
+				return err
+			})
+			objects, err := db.TestingAllObjects(ctx)
+			require.NoError(t, err)
+			require.Equal(t, workers*iterations, len(objects), "versions lost to concurrent commits")
 		})
 
 		t.Run("FinishCopyObject", func(t *testing.T) {
@@ -145,12 +200,13 @@ func TestNextVersionRace(t *testing.T) {
 
 			var pid int
 			require.NoError(t, tx.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pid))
+			held := testrand.UUID()
 			_, err = tx.ExecContext(ctx, `
 				INSERT INTO objects (project_id, bucket_name, object_key, version, stream_id)
 				SELECT $1, $2, $3, coalesce(max(version), 0) + 1, $4
 				FROM objects
 				WHERE (project_id, bucket_name, object_key) = ($1, $2, $3)
-			`, loc.ProjectID, loc.BucketName, loc.ObjectKey, testrand.UUID())
+			`, loc.ProjectID, loc.BucketName, loc.ObjectKey, held)
 			require.NoError(t, err)
 
 			wait = sync2.Go(func() {
@@ -173,6 +229,12 @@ func TestNextVersionRace(t *testing.T) {
 			require.NoError(t, tx.Commit())
 			wait()
 			require.NoError(t, writeErr)
+
+			var survived bool
+			require.NoError(t, rawDB.QueryRowContext(ctx, `
+				SELECT EXISTS (SELECT FROM objects WHERE stream_id = $1)
+			`, held).Scan(&survived))
+			require.True(t, survived, "the write replaced the transaction's object")
 		}
 
 		t.Run("BeginObjectNextVersion", func(t *testing.T) {
@@ -183,6 +245,33 @@ func TestNextVersionRace(t *testing.T) {
 					ObjectStream: obj,
 					Encryption:   metabasetest.DefaultEncryption,
 				})
+				return err
+			})
+		})
+
+		t.Run("CommitObject", func(t *testing.T) {
+			// The pending object isn't the highest version, so its commit moves it to the next one.
+			pending := metabasetest.RandObjectStream()
+			pending.Version = 1
+			metabasetest.CreatePendingObject(ctx, t, db, pending, 0)
+			other := pending
+			other.Version = 2
+			other.StreamID = testrand.UUID()
+			metabasetest.CreateObjectVersioned(ctx, t, db, other, 0)
+
+			race(t, pending.Location(), func() error {
+				_, err := db.CommitObject(ctx, metabase.CommitObject{
+					ObjectStream: pending,
+					Versioned:    true,
+				})
+				return err
+			})
+		})
+
+		t.Run("CommitInlineObject", func(t *testing.T) {
+			obj := metabasetest.RandObjectStream()
+			race(t, obj.Location(), func() error {
+				_, err := db.CommitInlineObject(ctx, inlineCommit(obj))
 				return err
 			})
 		})
