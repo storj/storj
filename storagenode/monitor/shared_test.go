@@ -344,11 +344,12 @@ func TestDiskSpace_AllocatedReportsConfiguredValue(t *testing.T) {
 
 func TestDiskSpace_HashStoreOnly_AvailableCappedByFree(t *testing.T) {
 	// Scenario: hashstore-only node where the computed available space
-	// exceeds actual free disk space. Available should be capped by DiskFree.
+	// exceeds actual free disk space. Available should be capped by DiskFree
+	// minus the reserved space.
 	//
 	// allocated=2TB, hashstore uses 500GB (UsedTotal), reserved=100GB
 	// computed available = 2TB - 500GB - 100GB = 1.4TB
-	// but actual free disk = 300GB, so available should be capped to 300GB.
+	// but actual free disk = 300GB, so available should be capped to 300GB - 100GB = 200GB.
 
 	const (
 		gb        = int64(1_000_000_000)
@@ -385,7 +386,117 @@ func TestDiskSpace_HashStoreOnly_AvailableCappedByFree(t *testing.T) {
 
 	ds, err := sd.DiskSpace(ctx)
 	require.NoError(t, err)
-	require.Equal(t, diskFree, ds.Available, "available should be capped by actual free disk space")
+	require.Equal(t, diskFree-100*gb, ds.Available, "available should be capped by actual free disk space minus reserved")
 	require.Equal(t, diskFree, ds.Free)
 	require.Equal(t, diskTotal, ds.Total)
+}
+
+func TestDiskSpace_SharedDisk_KeepsReservedFree(t *testing.T) {
+	// Scenario: two nodes share one disk. This node froze its effective
+	// allocation at startup (used + free at that time). Since then the other
+	// node filled the disk, which this node can't see in its own usage. The
+	// allocation based calculation still reports plenty of space, so only the
+	// disk free cap limits uploads. That cap must keep the compaction reserve
+	// free, otherwise the disk fills up and compactions fail.
+
+	const (
+		gb        = int64(1_000_000_000)
+		diskTotal = 18000 * gb
+		allocated = 16000 * gb
+		used      = 9000 * gb
+		reserved  = 26 * gb
+	)
+
+	ctx := context.Background()
+	log := zaptest.NewLogger(t)
+
+	for _, tc := range []struct {
+		name      string
+		diskFree  int64
+		available int64
+	}{
+		{name: "free above reserve", diskFree: 30 * gb, available: 4 * gb},
+		{name: "free equals reserve", diskFree: reserved, available: 0},
+		{name: "free below reserve", diskFree: 10 * gb, available: 0},
+		{name: "disk full", diskFree: 0, available: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sd := &SharedDisk{
+				log:                 log,
+				hashStore:           &mockHashStore{usage: SpaceUsage{UsedTotal: used, Reserved: reserved}},
+				allocatedDiskSpace:  allocated,
+				configuredDiskSpace: allocated,
+				minimumDiskSpace:    500 * gb,
+				dir: &mockDiskSpaceInfo{
+					info: blobstore.DiskInfo{
+						TotalSpace:     diskTotal,
+						AvailableSpace: tc.diskFree,
+					},
+				},
+			}
+
+			ds, err := sd.DiskSpace(ctx)
+			require.NoError(t, err)
+			require.Equal(t, tc.available, ds.Available)
+			require.Equal(t, tc.diskFree, ds.Free)
+			require.Zero(t, ds.Overused)
+		})
+	}
+}
+
+func TestDiskSpace_LegacyStoreAndLogsOnDifferentDisks(t *testing.T) {
+	// Scenario: the legacy piece store and the hashstore logs are on
+	// different disks. The reserve has to be kept free on the logs disk,
+	// while the legacy store is still capped by the free space on its own
+	// disk.
+
+	const (
+		gb        = int64(1_000_000_000)
+		diskTotal = 18000 * gb
+		allocated = 16000 * gb
+		used      = 9000 * gb
+		reserved  = 26 * gb
+	)
+
+	ctx := context.Background()
+	log := zaptest.NewLogger(t)
+
+	for _, tc := range []struct {
+		name      string
+		storeFree int64
+		logsFree  int64
+		available int64
+	}{
+		{name: "logs disk is tight", storeFree: 1000 * gb, logsFree: 30 * gb, available: 4 * gb},
+		{name: "logs disk is full", storeFree: 1000 * gb, logsFree: 0, available: 0},
+		{name: "store disk is tight", storeFree: 20 * gb, logsFree: 1000 * gb, available: 20 * gb},
+		{name: "store disk is full", storeFree: 0, logsFree: 1000 * gb, available: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sd := &SharedDisk{
+				log: log,
+				store: &mockPieceStore{
+					status: StorageStatus{
+						DiskTotal: diskTotal,
+						DiskFree:  tc.storeFree,
+					},
+				},
+				hashStore:           &mockHashStore{usage: SpaceUsage{UsedTotal: used, Reserved: reserved}},
+				allocatedDiskSpace:  allocated,
+				configuredDiskSpace: allocated,
+				minimumDiskSpace:    500 * gb,
+				dir: &mockDiskSpaceInfo{
+					info: blobstore.DiskInfo{
+						TotalSpace:     diskTotal,
+						AvailableSpace: tc.logsFree,
+					},
+				},
+			}
+
+			ds, err := sd.DiskSpace(ctx)
+			require.NoError(t, err)
+			require.Equal(t, tc.available, ds.Available)
+			require.Equal(t, tc.storeFree, ds.Free)
+		})
+	}
 }

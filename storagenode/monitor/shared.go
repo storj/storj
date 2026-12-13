@@ -167,15 +167,16 @@ func (s *SharedDisk) DiskSpace(ctx context.Context) (_ DiskSpace, err error) {
 		if err != nil {
 			return DiskSpace{}, Error.Wrap(err)
 		}
-	} else {
-		as, err := s.dir.AvailableSpace(ctx)
-		if err != nil {
-			s.log.Warn("unable to get disk space info, using zeros", zap.Error(err), zap.String("dir", s.hashStore.LogsPath()))
-		} else {
-			storageStatus = StorageStatus{
-				DiskTotal: as.TotalSpace,
-				DiskFree:  as.AvailableSpace,
-			}
+	}
+
+	// the hashstore logs may live on a different disk than the legacy piece store.
+	logs, logsErr := s.dir.AvailableSpace(ctx)
+	if logsErr != nil {
+		s.log.Warn("unable to get logs disk space", zap.Error(logsErr), zap.String("dir", s.hashStore.LogsPath()))
+	} else if s.store == nil {
+		storageStatus = StorageStatus{
+			DiskTotal: logs.TotalSpace,
+			DiskFree:  logs.AvailableSpace,
 		}
 	}
 
@@ -202,8 +203,18 @@ func (s *SharedDisk) DiskSpace(ctx context.Context) (_ DiskSpace, err error) {
 		overused = -available
 		available = 0
 	}
-	if storageStatus.DiskFree > 0 && storageStatus.DiskFree < available {
-		available = storageStatus.DiskFree
+	// The legacy piece store can't use more than is free on its disk.
+	if s.store != nil {
+		available = min(available, max(storageStatus.DiskFree, 0))
+	}
+	// The reserved space has to stay free on the logs disk too. The
+	// calculation above only sees this node's own usage, so anything else
+	// writing to the same disk (e.g. a second node) can consume the reserve
+	// without it being noticed. When that happens, the disk fills up to the
+	// satellite's minimum free space and compactions fail because they don't
+	// have enough room to rewrite logs.
+	if logsErr == nil {
+		available = min(available, max(logs.AvailableSpace-hashSpaceUsage.Reserved, 0))
 	}
 
 	diskSpace := DiskSpace{
