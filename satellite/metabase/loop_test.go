@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"storj.io/common/storj"
@@ -18,7 +19,30 @@ import (
 	"storj.io/storj/satellite/metabase"
 	"storj.io/storj/satellite/metabase/metabasetest"
 	"storj.io/storj/shared/dbutil"
+	"storj.io/storj/shared/tagsql"
 )
+
+// loopSnapshotTime waits for the test data to be visible in a historical
+// read. Under concurrent schema changes TiDB can lose access to the
+// temporary database at older timestamps. Use a recent, verified timestamp
+// and retry only the setup query. The loop itself must succeed immediately.
+func loopSnapshotTime(ctx context.Context, t *testing.T, db *metabase.DB, wantSegments int) time.Time {
+	t.Helper()
+	raw := db.ChooseAdapter(uuid.UUID{}).(interface{ UnderlyingDB() tagsql.DB }).UnderlyingDB()
+	impl := db.Implementation()
+	const lag = 100 * time.Millisecond
+	var snapshot time.Time
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		now, err := db.Now(ctx)
+		require.NoError(c, err)
+		snapshot = now.Add(-lag)
+		var count int
+		err = raw.QueryRowContext(ctx, "SELECT COUNT(*) FROM segments"+impl.AsOfSystemTime(snapshot)).Scan(&count)
+		require.NoError(c, err)
+		require.Equal(c, wantSegments, count)
+	}, 10*time.Second, lag)
+	return snapshot
+}
 
 func TestIterateLoopSegments(t *testing.T) {
 	metabasetest.Run(t, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
@@ -532,23 +556,8 @@ func TestIterateLoopSegments(t *testing.T) {
 
 			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
 
-			// These read timestamps come from the local clock but are resolved
-			// against database commit timestamps, and the two clocks agree only
-			// to within some unknown skew. So beforeUpload needs a quiet window
-			// on both sides: far enough after the preceding commits (schema
-			// creation, the previous subtest's cleanup) that it does not read an
-			// older state, and far enough before the upload that it cannot land
-			// after it. Skew in either direction is otherwise a coin flip.
-			const clockMargin = 1200 * time.Millisecond
-			time.Sleep(clockMargin)
-			beforeUpload := time.Now()
-			time.Sleep(clockMargin)
-
+			beforeUpload := loopSnapshotTime(ctx, t, db, 0)
 			object := metabasetest.CreateObject(ctx, t, db, metabasetest.RandObjectStream(), 1)
-			// let the read timestamps be safely in the past; TiDB and
-			// CockroachDB refuse timestamps at or after the current time
-			time.Sleep(clockMargin)
-			afterUpload := time.Now().Add(-100 * time.Millisecond)
 
 			// reading before the object was committed must not see it
 			metabasetest.IterateLoopSegments{
@@ -560,6 +569,7 @@ func TestIterateLoopSegments(t *testing.T) {
 			}.Check(ctx, t, db)
 
 			// reading after the object was committed must see it
+			afterUpload := loopSnapshotTime(ctx, t, db, 1)
 			defaultSegment := metabasetest.DefaultRawSegment(object.ObjectStream, metabase.SegmentPosition{})
 			metabasetest.IterateLoopSegments{
 				Opts: metabase.IterateLoopSegments{
@@ -650,10 +660,7 @@ func TestIterateLoopSegments(t *testing.T) {
 			metabasetest.DeleteAll{}.Check(ctx, t, db)
 			metabasetest.CreateObject(ctx, t, db, newStream(0x40, "filler"), 1)
 			original := metabasetest.CreateObject(ctx, t, db, newStream(0x80, "original"), 1)
-			// let the read timestamp be safely in the past; TiDB and CockroachDB
-			// refuse timestamps at or after the current time
-			time.Sleep(1200 * time.Millisecond)
-			readTS := time.Now().Add(-100 * time.Millisecond)
+			readTS := loopSnapshotTime(ctx, t, db, 2)
 
 			seen := scanWithCopy(readTS, original, copyStreamFor(original, 0x10, "copy-pinned"))
 			require.Contains(t, seen, original.StreamID,

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
@@ -16,6 +17,7 @@ import (
 	"storj.io/storj/satellite/metabase"
 	"storj.io/storj/satellite/metabase/metabasetest"
 	"storj.io/storj/satellite/metabase/rangedloop"
+	"storj.io/storj/shared/tagsql"
 )
 
 type in struct {
@@ -122,14 +124,29 @@ func runTest(ctx *testcontext.Context, t *testing.T, db *metabase.DB, in in, exp
 		createSegment(ctx, t, db, u)
 	}
 
-	// Use a staleness interval large enough to exercise the AS OF SYSTEM TIME
-	// path (on TiDB sub-second staleness is disabled), and sleep so that the
-	// table and the created segments predate the staleness window and remain
-	// visible to the stale read.
-	time.Sleep(2 * time.Second)
+	// TiDB disables relative reads below one second. Wait until the
+	// provider's stale read can see both the schema and the fixture.
+	const interval = -time.Second
+	if asOf := db.Implementation().AsOfSystemInterval(interval); asOf != "" {
+		raw := db.ChooseAdapter(uuid.UUID{}).(interface{ UnderlyingDB() tagsql.DB }).UnderlyingDB()
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			// Consecutive cases can have the same count in different ranges.
+			rows, err := raw.QueryContext(ctx, "SELECT stream_id FROM segments"+asOf)
+			require.NoError(c, err)
+			defer func() { require.NoError(c, rows.Close()) }()
+			var ids []string
+			for rows.Next() {
+				var id uuid.UUID
+				require.NoError(c, rows.Scan(&id))
+				ids = append(ids, id.String())
+			}
+			require.NoError(c, rows.Err())
+			require.ElementsMatch(c, in.streamIDs, ids)
+		}, 10*time.Second, -interval)
+	}
 
 	provider := rangedloop.NewMetabaseRangeSplitter(zap.NewNop(), db, rangedloop.Config{
-		AsOfSystemInterval: -1 * time.Second,
+		AsOfSystemInterval: interval,
 		StaleInterval:      -1 * time.Microsecond,
 		BatchSize:          in.batchSize,
 	})

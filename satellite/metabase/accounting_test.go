@@ -4,10 +4,13 @@
 package metabase_test
 
 import (
+	"context"
+	"fmt"
 	"sort"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"storj.io/common/testcontext"
@@ -15,7 +18,28 @@ import (
 	"storj.io/common/uuid"
 	"storj.io/storj/satellite/metabase"
 	"storj.io/storj/satellite/metabase/metabasetest"
+	"storj.io/storj/shared/tagsql"
 )
+
+// waitForTallySnapshot checks that even the oldest snapshot the tally can
+// read includes the fixture's commits. A pending row already contributes
+// to the object count before it acquires its final size and segment count.
+func waitForTallySnapshot(ctx context.Context, t *testing.T, db *metabase.DB, wantObjects, wantPending int) {
+	t.Helper()
+	asOf := db.Implementation().AsOfSystemInterval(-time.Second)
+	if asOf == "" {
+		return
+	}
+	raw := db.ChooseAdapter(uuid.UUID{}).(interface{ UnderlyingDB() tagsql.DB }).UnderlyingDB()
+	query := fmt.Sprintf("SELECT COUNT(*), COUNT(CASE WHEN status = %d THEN 1 END) FROM objects", metabase.Pending) + asOf
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		var count, pending int
+		err := raw.QueryRowContext(ctx, query).Scan(&count, &pending)
+		require.NoError(c, err)
+		require.Equal(c, wantObjects, count)
+		require.Equal(c, wantPending, pending)
+	}, 10*time.Second, 100*time.Millisecond)
+}
 
 func TestCollectBucketTallies(t *testing.T) {
 	metabasetest.Run(t, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
@@ -144,10 +168,6 @@ func TestCollectBucketTallies(t *testing.T) {
 
 			metabasetest.CreateObject(ctx, t, db, committed, 1)
 
-			// Sleep so the created objects predate the AS OF SYSTEM TIME staleness
-			// window used below and remain visible to the stale read.
-			time.Sleep(2 * time.Second)
-
 			expected := []metabase.BucketTally{
 				{
 					BucketLocation: metabase.BucketLocation{
@@ -193,6 +213,7 @@ func TestCollectBucketTallies(t *testing.T) {
 				Result: expected,
 			}.Check(ctx, t, db)
 
+			waitForTallySnapshot(ctx, t, db, len(expected), 1)
 			metabasetest.CollectBucketTallies{
 				Opts: metabase.CollectBucketTallies{
 					From: metabase.BucketLocation{
@@ -236,10 +257,6 @@ func TestCollectBucketTallies(t *testing.T) {
 			}
 			sortBucketLocations(bucketLocations)
 
-			// Sleep so the created objects predate the AS OF SYSTEM TIME staleness
-			// window used below and remain visible to the stale read.
-			time.Sleep(2 * time.Second)
-
 			metabasetest.CollectBucketTallies{
 				Opts: metabase.CollectBucketTallies{
 					From: bucketLocations[0],
@@ -248,6 +265,7 @@ func TestCollectBucketTallies(t *testing.T) {
 				Result: expected,
 			}.Check(ctx, t, db)
 
+			waitForTallySnapshot(ctx, t, db, len(expected), 0)
 			metabasetest.CollectBucketTallies{
 				Opts: metabase.CollectBucketTallies{
 					From:               bucketLocations[0],
