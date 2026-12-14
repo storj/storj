@@ -71,8 +71,6 @@ func runSchemaGen(ctx context.Context, log *zap.Logger) (_ []byte, err error) {
 		Info:    filepath.Join(storagePath, "piecestore.db"),
 		Info2:   filepath.Join(storagePath, "info.db"),
 		Pieces:  storagePath,
-
-		TestingDisableWAL: true,
 	})
 	if err != nil {
 		return nil, errs.New("Error creating new storagenode db: %+w", err)
@@ -234,7 +232,22 @@ func writeTableGoStruct(w io.Writer, table *dbschema.Table) (err error) {
 		})()
 	}
 	if len(table.ForeignKeys) > 0 {
-		printf("ForeignKeys: %#v,\n", table.ForeignKeys)
+		printf("ForeignKeys: []*dbschema.ForeignKey{\n")
+		for _, fk := range table.ForeignKeys {
+			printf("{\n")
+			printf("Name: %q,\n", fk.Name)
+			printf("LocalColumns: %#v,\n", fk.LocalColumns)
+			printf("ForeignTable: %q,\n", fk.ForeignTable)
+			printf("ForeignColumns: %#v,\n", fk.ForeignColumns)
+			if fk.OnDelete != "" {
+				printf("OnDelete: %q,\n", fk.OnDelete)
+			}
+			if fk.OnUpdate != "" {
+				printf("OnUpdate: %q,\n", fk.OnUpdate)
+			}
+			printf("},\n")
+		}
+		printf("},\n")
 	}
 
 	return err
@@ -254,6 +267,9 @@ func writeColumnGoStruct(w io.Writer, column *dbschema.Column) (err error) {
 	printf("Name: %q,\n", column.Name)
 	printf("Type: %q,\n", column.Type)
 	printf("IsNullable: %t,\n", column.IsNullable)
+	if column.Default != "" {
+		printf("Default: %q,\n", column.Default)
+	}
 
 	return err
 }

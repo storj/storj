@@ -31,7 +31,7 @@ func TestQuery(t *testing.T) {
 
 	_, err = db.ExecContext(ctx, `
 		CREATE TABLE users (
-			a integer NOT NULL,
+			a integer NOT NULL DEFAULT 1,
 			b integer NOT NULL,
 			c text,
 			UNIQUE (c),
@@ -42,7 +42,7 @@ func TestQuery(t *testing.T) {
 			a text NOT NULL,
 			x text,
 			b text,
-			PRIMARY KEY (a, x),
+			PRIMARY KEY (x, a),
 			UNIQUE ( x ),
 			UNIQUE ( a, b )
 		);
@@ -59,7 +59,7 @@ func TestQuery(t *testing.T) {
 			{
 				Name: "users",
 				Columns: []*dbschema.Column{
-					{Name: "a", Type: "INTEGER", IsNullable: false},
+					{Name: "a", Type: "INTEGER", IsNullable: false, Default: "1"},
 					{Name: "b", Type: "INTEGER", IsNullable: false},
 					{Name: "c", Type: "TEXT", IsNullable: true},
 				},
@@ -76,7 +76,7 @@ func TestQuery(t *testing.T) {
 					{Name: "x", Type: "TEXT", IsNullable: false}, // not null, because primary key
 					{Name: "b", Type: "TEXT", IsNullable: true},
 				},
-				PrimaryKey: []string{"a", "x"},
+				PrimaryKey: []string{"x", "a"},
 				Unique: [][]string{
 					{"a", "b"},
 					{"x"},

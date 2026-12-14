@@ -103,10 +103,15 @@ func discoverTable(ctx context.Context, db dbschema.Queryer, schema *dbschema.Sc
 			Name:       name,
 			Type:       columnType,
 			IsNullable: !notNull && pk == 0,
+			Default:    defaultValue.String,
 		}
 		table.AddColumn(column)
 		if pk > 0 {
-			table.PrimaryKey = append(table.PrimaryKey, name)
+			// PRAGMA table_info returns columns in table order and a one-based key position.
+			for len(table.PrimaryKey) < pk {
+				table.PrimaryKey = append(table.PrimaryKey, "")
+			}
+			table.PrimaryKey[pk-1] = name
 		}
 	}
 	err = errs.Combine(tableRows.Err(), tableRows.Close())

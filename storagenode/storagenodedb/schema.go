@@ -18,21 +18,25 @@ func Schema() map[string]*dbschema.Schema {
 							Name:       "delete_total",
 							Type:       "BIGINT",
 							IsNullable: true,
+							Default:    "0",
 						},
 						{
 							Name:       "get_audit_total",
 							Type:       "BIGINT",
 							IsNullable: true,
+							Default:    "0",
 						},
 						{
 							Name:       "get_repair_total",
 							Type:       "BIGINT",
 							IsNullable: true,
+							Default:    "0",
 						},
 						{
 							Name:       "get_total",
 							Type:       "BIGINT",
 							IsNullable: true,
+							Default:    "0",
 						},
 						{
 							Name:       "interval_start",
@@ -43,11 +47,13 @@ func Schema() map[string]*dbschema.Schema {
 							Name:       "put_repair_total",
 							Type:       "BIGINT",
 							IsNullable: true,
+							Default:    "0",
 						},
 						{
 							Name:       "put_total",
 							Type:       "BIGINT",
 							IsNullable: true,
+							Default:    "0",
 						},
 						{
 							Name:       "satellite_id",
@@ -265,11 +271,13 @@ func Schema() map[string]*dbschema.Schema {
 							Name:       "link",
 							Type:       "TEXT",
 							IsNullable: false,
+							Default:    "''",
 						},
 						{
 							Name:       "link_label",
 							Type:       "TEXT",
 							IsNullable: false,
+							Default:    "''",
 						},
 						{
 							Name:       "message",
@@ -445,6 +453,7 @@ func Schema() map[string]*dbschema.Schema {
 							Name:       "total",
 							Type:       "INTEGER",
 							IsNullable: false,
+							Default:    "0",
 						},
 					},
 				},
@@ -793,6 +802,7 @@ func Schema() map[string]*dbschema.Schema {
 							Name:       "piece_counts",
 							Type:       "INTEGER",
 							IsNullable: false,
+							Default:    "0",
 						},
 						{
 							Name:       "piece_prefix",
@@ -813,6 +823,7 @@ func Schema() map[string]*dbschema.Schema {
 							Name:       "total_content_size",
 							Type:       "INTEGER",
 							IsNullable: false,
+							Default:    "0",
 						},
 					},
 				},

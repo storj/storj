@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	_ "github.com/mattn/go-sqlite3" // used indirectly.
 	"github.com/spacemonkeygo/monkit/v3"
 	"github.com/zeebo/errs"
@@ -473,8 +474,10 @@ func (db *DB) preflight(ctx context.Context, dbName string, dbContainer DBContai
 		db.log.Warn(fmt.Sprintf("database %q: schema contains unexpected indices %v", dbName, extraIdxs))
 	}
 
-	// expect expected schema to match actual schema
-	if diff := cmp.Diff(expectedSchema, schema); diff != "" {
+	// Migration tests compare defaults, but preflight historically ignored
+	// them. SQLite preserves SQL spelling, so equivalent defaults on a rebuilt
+	// table could otherwise prevent a node from starting.
+	if diff := cmp.Diff(expectedSchema, schema, cmpopts.IgnoreFields(dbschema.Column{}, "Default")); diff != "" {
 		return ErrPreflight.New("database %q: expected schema does not match actual: %s", dbName, diff)
 	}
 

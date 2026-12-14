@@ -21,6 +21,17 @@ func TestPreflightSchema(t *testing.T) {
 		require.NoError(t, err)
 	})
 
+	// A rebuilt table can store an equivalent default with different quoting.
+	// SQLite applies integer affinity to both DEFAULT 0 and DEFAULT '0'.
+	storagenodedbtest.Run(t, func(ctx *testcontext.Context, t *testing.T, db storagenode.DB) {
+		rawDBs := db.(*storagenodedb.DB).RawDatabases()
+		spaceDB := rawDBs[storagenodedb.PieceSpaceUsedDBName].GetDB()
+		_, err := spaceDB.ExecContext(ctx, `ALTER TABLE piece_space_used DROP COLUMN total;
+			ALTER TABLE piece_space_used ADD COLUMN total INTEGER NOT NULL DEFAULT '0'`)
+		require.NoError(t, err)
+		require.NoError(t, db.Preflight(ctx))
+	})
+
 	// adding something to the schema should cause a preflight error
 	storagenodedbtest.Run(t, func(ctx *testcontext.Context, t *testing.T, db storagenode.DB) {
 		err := db.Preflight(ctx)

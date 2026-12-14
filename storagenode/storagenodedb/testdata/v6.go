@@ -39,7 +39,7 @@ var v6 = MultiDBState{
 					uplink_cert_id    INTEGER NOT NULL,
 
 					deletion_failed_at TIMESTAMP,
-					piece_creation TIMESTAMP NOT NULL,
+					piece_creation TIMESTAMP NOT NULL DEFAULT 'epoch',
 
 					FOREIGN KEY(uplink_cert_id) REFERENCES certificate(cert_id)
 				);

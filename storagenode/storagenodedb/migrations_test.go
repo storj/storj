@@ -184,4 +184,7 @@ func TestMigrate(t *testing.T) {
 			}
 		}
 	}
+
+	// A node upgraded through every historical migration must still start.
+	require.NoError(t, db.Preflight(ctx))
 }

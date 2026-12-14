@@ -33,12 +33,12 @@ var v11 = MultiDBState{
 					piece_size       BIGINT    NOT NULL,
 					piece_expiration TIMESTAMP,
 
-					order_limit       BLOB    NOT NULL,
+					order_limit       BLOB    NOT NULL DEFAULT X'',
 					uplink_piece_hash BLOB    NOT NULL,
 					uplink_cert_id    INTEGER NOT NULL,
 
 					deletion_failed_at TIMESTAMP,
-					piece_creation TIMESTAMP NOT NULL,
+					piece_creation TIMESTAMP NOT NULL DEFAULT 'epoch',
 
 					FOREIGN KEY(uplink_cert_id) REFERENCES certificate(cert_id)
 				);
