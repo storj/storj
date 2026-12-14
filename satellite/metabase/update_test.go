@@ -823,6 +823,36 @@ func TestSetObjectExactVersionLegalHold(t *testing.T) {
 	})
 }
 
+func TestSetLastCommittedLockSkipsExpiredVersions(t *testing.T) {
+	metabasetest.Run(t, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
+		for _, op := range []string{"legal hold", "retention"} {
+			t.Run(op, func(t *testing.T) {
+				defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+				obj := metabasetest.RandObjectStream()
+				live := metabasetest.CreateObjectVersioned(ctx, t, db, obj, 0)
+				obj.Version++
+				obj.StreamID = testrand.UUID()
+				expired := metabasetest.CreateExpiredObject(ctx, t, db, obj, 0, time.Now().Add(-time.Hour))
+
+				if op == "legal hold" {
+					live.LegalHold = true
+					require.NoError(t, db.SetObjectLastCommittedLegalHold(ctx, metabase.SetObjectLastCommittedLegalHold{
+						ObjectLocation: obj.Location(),
+						Enabled:        true,
+					}))
+				} else {
+					live.Retention = metabase.Retention{Mode: storj.ComplianceMode, RetainUntil: time.Now().Add(time.Hour)}
+					require.NoError(t, db.SetObjectLastCommittedRetention(ctx, metabase.SetObjectLastCommittedRetention{
+						ObjectLocation: obj.Location(),
+						Retention:      live.Retention,
+					}))
+				}
+				metabasetest.Verify{Objects: []metabase.RawObject{metabase.RawObject(live), metabase.RawObject(expired)}}.Check(ctx, t, db)
+			})
+		}
+	})
+}
+
 func TestSetObjectLastCommittedLegalHold(t *testing.T) {
 	metabasetest.Run(t, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
 		objStream := metabasetest.RandObjectStream()
@@ -1047,6 +1077,18 @@ func TestSetObjectExactVersionRetention(t *testing.T) {
 			{name: "Compliance mode", mode: storj.ComplianceMode},
 			{name: "Governance mode", mode: storj.GovernanceMode},
 		}
+
+		t.Run("Change mode after expiration", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+			obj := createObject(t, objStream, metabase.Retention{
+				Mode: storj.ComplianceMode, RetainUntil: time.Now().Add(-time.Hour),
+			})
+			obj.Retention = metabase.Retention{Mode: storj.GovernanceMode, RetainUntil: time.Now().Add(time.Hour)}
+			require.NoError(t, db.SetObjectExactVersionRetention(ctx, metabase.SetObjectExactVersionRetention{
+				ObjectLocation: loc, Version: obj.Version, Retention: obj.Retention,
+			}))
+			metabasetest.Verify{Objects: []metabase.RawObject{metabase.RawObject(obj)}}.Check(ctx, t, db)
+		})
 
 		t.Run("Set retention", func(t *testing.T) {
 			for _, tt := range testCases {
@@ -1524,6 +1566,18 @@ func TestSetObjectLastCommittedRetention(t *testing.T) {
 			{name: "Compliance mode", mode: storj.ComplianceMode},
 			{name: "Governance mode", mode: storj.GovernanceMode},
 		}
+
+		t.Run("Change mode after expiration", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+			obj := createObject(t, objStream, metabase.Retention{
+				Mode: storj.ComplianceMode, RetainUntil: time.Now().Add(-time.Hour),
+			})
+			obj.Retention = metabase.Retention{Mode: storj.GovernanceMode, RetainUntil: time.Now().Add(time.Hour)}
+			require.NoError(t, db.SetObjectLastCommittedRetention(ctx, metabase.SetObjectLastCommittedRetention{
+				ObjectLocation: loc, Retention: obj.Retention,
+			}))
+			metabasetest.Verify{Objects: []metabase.RawObject{metabase.RawObject(obj)}}.Check(ctx, t, db)
+		})
 
 		t.Run("Set retention", func(t *testing.T) {
 			for _, tt := range testCases {

@@ -604,6 +604,7 @@ func (p *PostgresAdapter) SetObjectLastCommittedLegalHold(ctx context.Context, o
 			WHERE
 				(project_id, bucket_name, object_key) = ($1, $2, $3)
 				AND status <> `+statusPending+`
+				AND (expires_at IS NULL OR expires_at > now())
 			ORDER BY version DESC
 			LIMIT 1
 		), updated AS (
@@ -668,6 +669,7 @@ func (t *TiDBAdapter) SetObjectLastCommittedLegalHold(ctx context.Context, opts 
 			WHERE
 				(project_id, bucket_name, object_key) = (?, ?, ?)
 				AND status <> `+statusPending+`
+				AND (expires_at IS NULL OR expires_at > NOW(6))
 			ORDER BY version DESC
 			LIMIT 1
 			FOR UPDATE`,
@@ -774,13 +776,9 @@ func (p *PostgresAdapter) SetObjectExactVersionRetention(ctx context.Context, op
 						THEN FALSE
 					ELSE
 						retention_mode & `+retentionModeGovernance+` != 0 AND $5 -- Governance bypass
-						OR CASE
-							-- Removal is only allowed if the period has expired.
-							WHEN $7::TIMESTAMPTZ IS NULL THEN retain_until <= $8
-							-- Alteration is only allowed if the period isn't being shortened
-							-- and the mode isn't being changed.
-							ELSE retain_until <= $7 AND retention_mode & `+retentionModeComplianceAndGovernanceMask+` = $6
-						END
+						OR retain_until <= $8
+						-- Active retention may only be extended in the same mode.
+						OR (retain_until <= $7 AND retention_mode & `+retentionModeComplianceAndGovernanceMask+` = $6)
 				END
 			RETURNING 1
 		)
@@ -924,6 +922,7 @@ func (p *PostgresAdapter) SetObjectLastCommittedRetention(ctx context.Context, o
 			WHERE
 				(project_id, bucket_name, object_key) = ($1, $2, $3)
 				AND status <> `+statusPending+`
+				AND (expires_at IS NULL OR expires_at > now())
 			ORDER BY version DESC
 			LIMIT 1
 		), updated AS (
@@ -948,13 +947,9 @@ func (p *PostgresAdapter) SetObjectLastCommittedRetention(ctx context.Context, o
 						THEN FALSE
 					ELSE
 						retention_mode & `+retentionModeGovernance+` != 0 AND $4 -- Governance bypass
-						OR CASE
-							-- Removal is only allowed if the period has expired.
-							WHEN $6::TIMESTAMPTZ IS NULL THEN retain_until <= $7
-							-- Alteration is only allowed if the period isn't being shortened
-							-- and the mode isn't being changed.
-							ELSE retain_until <= $6 AND retention_mode & `+retentionModeComplianceAndGovernanceMask+` = $5
-						END
+						OR retain_until <= $7
+						-- Active retention may only be extended in the same mode.
+						OR (retain_until <= $6 AND retention_mode & `+retentionModeComplianceAndGovernanceMask+` = $5)
 				END
 			RETURNING 1
 		)
@@ -1012,6 +1007,7 @@ func (t *TiDBAdapter) SetObjectLastCommittedRetention(ctx context.Context, opts 
 			WHERE
 				(project_id, bucket_name, object_key) = (?, ?, ?)
 				AND status <> `+statusPending+`
+				AND (expires_at IS NULL OR expires_at > NOW(6))
 			ORDER BY version DESC
 			LIMIT 1
 			FOR UPDATE`,

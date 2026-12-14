@@ -924,7 +924,8 @@ func (p *PostgresAdapter) GetLatestObjectLastSegment(ctx context.Context, opts G
 				FROM objects
 				WHERE
 					(project_id, bucket_name, object_key) = ($1, $2, $3) AND
-					status <> `+statusPending+`
+					status <> `+statusPending+` AND
+					(expires_at IS NULL OR expires_at > now())
 					ORDER BY version DESC
 					LIMIT 1
 			)
@@ -982,7 +983,8 @@ func (t *TiDBAdapter) GetLatestObjectLastSegment(ctx context.Context, opts GetLa
 				FROM objects
 				WHERE
 					(project_id, bucket_name, object_key) = (?, ?, ?) AND
-					status <> `+statusPending+`
+					status <> `+statusPending+` AND
+					(expires_at IS NULL OR expires_at > NOW(6))
 					ORDER BY version DESC
 					LIMIT 1
 			)
@@ -1197,6 +1199,7 @@ func (p *PostgresAdapter) GetObjectLastCommittedLegalHold(ctx context.Context, o
 		WHERE
 			(project_id, bucket_name, object_key) = ($1, $2, $3)
 			AND status <> `+statusPending+`
+			AND (expires_at IS NULL OR expires_at > now())
 		ORDER BY version DESC
 		LIMIT 1
 		`, opts.ProjectID, opts.BucketName, opts.ObjectKey,
@@ -1232,6 +1235,7 @@ func (t *TiDBAdapter) GetObjectLastCommittedLegalHold(ctx context.Context, opts 
 		WHERE
 			(project_id, bucket_name, object_key) = (?, ?, ?)
 			AND status <> `+statusPending+`
+			AND (expires_at IS NULL OR expires_at > NOW(6))
 		ORDER BY version DESC
 		LIMIT 1
 		`, opts.ProjectID, opts.BucketName, opts.ObjectKey,
@@ -1370,6 +1374,7 @@ func (p *PostgresAdapter) GetObjectLastCommittedRetention(ctx context.Context, o
 		WHERE
 			(project_id, bucket_name, object_key) = ($1, $2, $3)
 			AND status <> `+statusPending+`
+			AND (expires_at IS NULL OR expires_at > now())
 		ORDER BY version DESC
 		LIMIT 1
 		`, opts.ProjectID, opts.BucketName, opts.ObjectKey,
@@ -1407,6 +1412,7 @@ func (t *TiDBAdapter) GetObjectLastCommittedRetention(ctx context.Context, opts 
 		WHERE
 			(project_id, bucket_name, object_key) = (?, ?, ?)
 			AND status <> `+statusPending+`
+			AND (expires_at IS NULL OR expires_at > NOW(6))
 		ORDER BY version DESC
 		LIMIT 1
 		`, opts.ProjectID, opts.BucketName, opts.ObjectKey,

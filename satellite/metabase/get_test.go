@@ -1353,6 +1353,26 @@ func TestGetSegmentByPosition(t *testing.T) {
 	})
 }
 
+func TestLatestReadsExcludeExpiredObjects(t *testing.T) {
+	metabasetest.Run(t, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
+		obj := metabasetest.RandObjectStream()
+		metabasetest.CreateExpiredObject(ctx, t, db, obj, 1, time.Now().Add(-time.Hour))
+
+		t.Run("last segment", func(t *testing.T) {
+			_, err := db.GetLatestObjectLastSegment(ctx, metabase.GetLatestObjectLastSegment{ObjectLocation: obj.Location()})
+			require.True(t, metabase.ErrObjectNotFound.Has(err), err)
+		})
+		t.Run("legal hold", func(t *testing.T) {
+			_, err := db.GetObjectLastCommittedLegalHold(ctx, metabase.GetObjectLastCommittedLegalHold{ObjectLocation: obj.Location()})
+			require.True(t, metabase.ErrObjectNotFound.Has(err), err)
+		})
+		t.Run("retention", func(t *testing.T) {
+			_, err := db.GetObjectLastCommittedRetention(ctx, metabase.GetObjectLastCommittedRetention{ObjectLocation: obj.Location()})
+			require.True(t, metabase.ErrObjectNotFound.Has(err), err)
+		})
+	})
+}
+
 func TestGetLatestObjectLastSegment(t *testing.T) {
 	metabasetest.Run(t, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
 		obj := metabasetest.RandObjectStream()
