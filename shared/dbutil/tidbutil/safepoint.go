@@ -475,10 +475,7 @@ func (holds Holds) alignReadTime(ctx context.Context) error {
 // validate checks the settings that are independent of the cluster.
 func (config SafepointConfig) validate() error {
 	if config.TTL < time.Second {
-		// The legacy service safepoint API takes the TTL in whole seconds, and
-		// a sub-second value truncates to 0, which that API defines as
-		// "delete": every heartbeat would silently remove the hold and the
-		// scan would keep running unprotected. Refuse instead.
+		// One second is the smallest positive lifetime supported by the legacy API.
 		return Error.New("safepoint TTL must be at least 1s, got %s", config.TTL)
 	}
 	return nil
@@ -691,7 +688,13 @@ func (holder *Holder) set(ctx context.Context) error {
 		holder.useLegacy = true
 	}
 
-	minSafepoint, err := holder.client.UpdateServiceGCSafePoint(ctx, holder.serviceID, int64(holder.ttl.Seconds()), holder.tso)
+	// PD takes whole seconds. Round up so the hold cannot expire before
+	// the heartbeat schedule based on the configured duration expects it to.
+	ttl := int64(holder.ttl / time.Second)
+	if holder.ttl%time.Second != 0 {
+		ttl++
+	}
+	minSafepoint, err := holder.client.UpdateServiceGCSafePoint(ctx, holder.serviceID, ttl, holder.tso)
 	if err != nil {
 		return Error.New("updating service GC safepoint: %w", err)
 	}

@@ -37,6 +37,7 @@ type fakePD struct {
 	barriers     map[string]uint64
 	barrierSets  int // counts SetGCBarrier calls, so refreshes are observable
 	legacy       map[string]uint64
+	legacyTTL    int64
 	minSafepoint uint64
 	closed       bool
 	closes       int // counts Close calls, so releasing one cluster twice is visible
@@ -82,6 +83,7 @@ func (f *fakePD) UpdateServiceGCSafePoint(ctx context.Context, serviceID string,
 		delete(f.legacy, serviceID)
 	} else {
 		f.legacy[serviceID] = safePoint
+		f.legacyTTL = ttl
 	}
 	return f.minSafepoint, nil
 }
@@ -183,7 +185,7 @@ func TestHolder_LegacyFallback(t *testing.T) {
 	holder, err := hold(ctx, zaptest.NewLogger(t), fake, SafepointConfig{
 		PDEndpoints: "fake:2379",
 		ServiceID:   "test",
-		TTL:         time.Minute,
+		TTL:         1800 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -202,6 +204,9 @@ func TestHolder_LegacyFallback(t *testing.T) {
 
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
+	if fake.legacyTTL != 2 {
+		t.Errorf("legacy safepoint TTL was %d seconds, expected 2", fake.legacyTTL)
+	}
 	if _, ok := fake.legacy[holder.ServiceID()]; ok {
 		t.Fatal("service safepoint was not removed on release")
 	}
@@ -211,9 +216,7 @@ func TestHold_RejectsSubSecondTTL(t *testing.T) {
 	ctx := testcontext.New(t)
 	defer ctx.Cleanup()
 
-	// The legacy API takes whole seconds, where a truncated 0 means "delete";
-	// a sub-second TTL must be refused up front rather than letting every
-	// heartbeat silently remove the hold. Hold rejects it before dialing PD.
+	// Reject a TTL below the supported minimum before dialing PD.
 	_, err := Hold(ctx, zaptest.NewLogger(t), SafepointConfig{
 		PDEndpoints: "fake:2379",
 		ServiceID:   "test",
