@@ -163,5 +163,12 @@ func tidbLockLocationsQuery(locs []ObjectLocation) dx.Query {
 			WHERE (project_id, bucket_name, object_key, version) IN (` + strings.Join(tuples, ", ") + `)
 			FOR UPDATE`,
 		Args: args,
+		// This SELECT produces a result set even though version zero never exists.
+		// Consume it so dx can batch it with the other precommit reads.
+		Do: func(rows dx.Rows) error {
+			for rows.Next() {
+			}
+			return rows.Err()
+		},
 	}
 }

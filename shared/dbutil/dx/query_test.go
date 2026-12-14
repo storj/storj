@@ -65,7 +65,7 @@ func runDoTests(ctx context.Context, t *testing.T, tempDB *dbutil.TempDatabase) 
 
 		err := dx.Do(ctx, db,
 			dx.Query{
-				Statement: `SELECT COUNT(*) FROM items`,
+				Statement: `SELECT COUNT(*) FROM items -- first query`,
 				Do: func(rows dx.Rows) error {
 					require.True(t, rows.Next())
 					return rows.Scan(&count)
@@ -97,6 +97,20 @@ func runDoTests(ctx context.Context, t *testing.T, tempDB *dbutil.TempDatabase) 
 		require.Equal(t, 3, count)
 		require.Equal(t, "one", first)
 		require.Equal(t, []int64{1, 2, 3}, ids)
+	})
+
+	t.Run("a command before a query preserves its result set", func(t *testing.T) {
+		tx, err := db.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, tx.Rollback()) }()
+
+		var label string
+		err = dx.Do(ctx, tx,
+			dx.Query{Statement: `INSERT INTO items VALUES (4, 'four')`},
+			dx.Query{Statement: `SELECT label FROM items WHERE id = 4`, Do: dx.ScanRow(&label)},
+		)
+		require.NoError(t, err)
+		require.Equal(t, "four", label)
 	})
 
 	t.Run("empty queries are skipped", func(t *testing.T) {

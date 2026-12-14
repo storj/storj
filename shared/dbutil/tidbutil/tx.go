@@ -268,7 +268,7 @@ func (tx *Tx) buildFinal() (head string, args []any, checks []batchStatement, wr
 	var guardCase strings.Builder
 	for _, p := range tx.pending {
 		sb.WriteString(p.statement)
-		sb.WriteByte(';')
+		sb.WriteString("\n;") // End any trailing line comment before the next statement.
 		writeArgs = append(writeArgs, p.args...)
 		writeIndexes = append(writeIndexes, stmtIndex)
 		stmtIndex++
@@ -509,7 +509,7 @@ func (tx *Tx) CommitWithExec(ctx context.Context, statement string, args ...any)
 	if tx.committed {
 		return errs.New("tidbutil.Tx already committed")
 	}
-	_, err = tx.send(ctx, statement+";COMMIT", args, func(query string, args []any) error {
+	_, err = tx.send(ctx, statement+"\n;COMMIT", args, func(query string, args []any) error {
 		_, err := tx.conn.ExecContext(ctx, query, args...)
 		return err
 	})
@@ -543,7 +543,7 @@ func (tx *Tx) CommitWithQuery(ctx context.Context, query string, args []any, sca
 		return errs.New("tidbutil.Tx already committed")
 	}
 	var rows tagsql.Rows
-	_, err = tx.send(ctx, query+";COMMIT", args, func(query string, args []any) (err error) {
+	_, err = tx.send(ctx, query+"\n;COMMIT", args, func(query string, args []any) (err error) {
 		rows, err = tx.conn.QueryContext(ctx, query, args...)
 		return err
 	})

@@ -45,9 +45,9 @@ type Query struct {
 	Statement string
 	// Args are the bound parameters for Statement.
 	Args []any
-	// Do is invoked with the result set produced by Statement. It should
-	// consume the rows with rows.Next as needed. If Do is nil the result set
-	// is left untouched.
+	// Do is invoked with the result set produced by Statement. Leave it nil
+	// for commands that produce no rows. TiDB can only batch statements
+	// known to produce result sets, so a nil Do disables that optimization.
 	Do func(rows Rows) error
 }
 
@@ -154,8 +154,13 @@ func doMultiStatement(ctx context.Context, exec tagsql.ExecQueryer, queries []Qu
 	var sb strings.Builder
 	args := make([]any, 0, len(queries)*2)
 	for i, q := range queries {
+		// The MySQL driver skips command acknowledgments. A command in
+		// the batch could shift every later result to the wrong callback.
+		if q.Do == nil {
+			return doSequential(ctx, exec, queries)
+		}
 		if i > 0 {
-			sb.WriteByte(';')
+			sb.WriteString("\n;") // End any trailing line comment before the next statement.
 		}
 		sb.WriteString(q.Statement)
 		args = append(args, q.Args...)
@@ -170,9 +175,6 @@ func doMultiStatement(ctx context.Context, exec tagsql.ExecQueryer, queries []Qu
 	for i, q := range queries {
 		if i > 0 && !rows.NextResultSet() {
 			return Error.Wrap(errs.Combine(rows.Err(), errs.New("missing result set %d", i)))
-		}
-		if q.Do == nil {
-			continue
 		}
 		if err := q.Do(rows); err != nil {
 			return err

@@ -1277,3 +1277,42 @@ func TestWithTx_CommitWithQueryLateError(t *testing.T) {
 		require.Zero(t, n)
 	}
 }
+
+func TestWithTx_TrailingComments(t *testing.T) {
+	connstr, _, _ := strings.Cut(dbtest.PickTiDB(t), "!!master=")
+	ctx := testcontext.New(t)
+	defer ctx.Cleanup()
+	db, err := tidbutil.OpenUnique(ctx, connstr, "batchtx_comment")
+	require.NoError(t, err)
+	defer ctx.Check(db.Close)
+	db.SetMaxOpenConns(1)
+	_, err = db.ExecContext(ctx, "CREATE TABLE t (id INT PRIMARY KEY)")
+	require.NoError(t, err)
+
+	for _, method := range []string{"queued", "exec", "query"} {
+		t.Run(method, func(t *testing.T) {
+			_, err := db.ExecContext(ctx, "DELETE FROM t")
+			require.NoError(t, err)
+			err = tidbutil.WithTx(ctx, db.DB, func(ctx context.Context, tx *tidbutil.Tx) error {
+				switch method {
+				case "queued":
+					tx.EnqueueExec("INSERT INTO t VALUES (1) -- first")
+					tx.EnqueueExec("INSERT INTO t VALUES (2)")
+					return nil
+				case "exec":
+					return tx.CommitWithExec(ctx, "INSERT INTO t VALUES (1), (2) # final write")
+				default:
+					tx.EnqueueExec("INSERT INTO t VALUES (1), (2)")
+					return tx.CommitWithQuery(ctx, "SELECT id FROM t -- final read", nil, nil)
+				}
+			})
+			require.NoError(t, err)
+			// ROLLBACK on this connection must have nothing left to undo.
+			_, err = db.ExecContext(ctx, "ROLLBACK")
+			require.NoError(t, err)
+			var n int
+			require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM t").Scan(&n))
+			require.Equal(t, 2, n)
+		})
+	}
+}
