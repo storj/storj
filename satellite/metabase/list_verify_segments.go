@@ -149,16 +149,38 @@ func (db *DB) ListVerifySegments(ctx context.Context, opts ListVerifySegments) (
 		return ListVerifySegmentsResult{}, ErrInvalidRequest.New("invalid limit: %d", opts.Limit)
 	}
 	ListVerifyLimit.Ensure(&opts.Limit)
-	result.Segments = make([]VerifySegment, 0, opts.Limit)
-
 	for _, adapter := range db.adapters {
-		theseSegments, err := adapter.ListVerifySegments(ctx, opts)
+		segments, err := adapter.ListVerifySegments(ctx, opts)
 		if err != nil {
 			return ListVerifySegmentsResult{}, Error.Wrap(err)
 		}
-		result.Segments = append(result.Segments, theseSegments...)
+		result.Segments = mergeVerifySegments(result.Segments, segments, opts.Limit)
 	}
-	return result, Error.Wrap(err)
+	return result, nil
+}
+
+// mergeVerifySegments keeps the first limit segments in cursor order.
+// Each adapter already returns a sorted page of at most limit segments.
+func mergeVerifySegments(a, b []VerifySegment, limit int) []VerifySegment {
+	if len(a) == 0 {
+		return b
+	}
+	if len(b) == 0 {
+		return a
+	}
+	n := min(len(a)+len(b), limit)
+	page := make([]VerifySegment, 0, n)
+	for len(a) > 0 && len(b) > 0 && len(page) < n {
+		if a[0].StreamID.Less(b[0].StreamID) || (a[0].StreamID == b[0].StreamID && a[0].Position.Less(b[0].Position)) {
+			page = append(page, a[0])
+			a = a[1:]
+		} else {
+			page = append(page, b[0])
+			b = b[1:]
+		}
+	}
+	page = append(page, a[:min(len(a), n-len(page))]...)
+	return append(page, b[:n-len(page)]...)
 }
 
 // ListVerifySegments lists the segments in a specified stream.
