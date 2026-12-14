@@ -98,9 +98,6 @@ type NodeCheckService struct {
 	netAlias           map[string]netAlias
 	nodeInfoByNetAlias map[metabase.NodeAlias]nodeInfo
 
-	// table for converting a node alias to a net alias
-	nodeAliasToNetAlias []netAlias
-
 	scratch bitset
 }
 
@@ -108,6 +105,7 @@ type NodeCheckService struct {
 type netAlias int
 
 type nodeInfo struct {
+	netAlias     netAlias
 	vetted       bool
 	disqualified bool
 	exited       bool
@@ -139,7 +137,6 @@ func (service *NodeCheckService) init(ctx context.Context) (err error) {
 	}
 	service.netAlias = make(map[string]netAlias)
 	service.nodeInfoByNetAlias = make(map[metabase.NodeAlias]nodeInfo)
-	service.nodeAliasToNetAlias = make([]netAlias, service.aliasMap.Max()+1)
 
 	err = service.overlay.IterateAllNodeDossiers(ctx, func(ctx context.Context, node *overlay.NodeDossier) error {
 		nodeAlias, ok := service.aliasMap.Alias(node.Id)
@@ -156,12 +153,12 @@ func (service *NodeCheckService) init(ctx context.Context) (err error) {
 			service.netAlias[net] = alias
 		}
 		nodeInfo := nodeInfo{
+			netAlias:     alias,
 			vetted:       node.Reputation.Status.VettedAt != nil,
 			disqualified: node.Reputation.Status.Disqualified != nil,
 			exited:       node.ExitStatus.ExitFinishedAt != nil,
 		}
 		service.nodeInfoByNetAlias[nodeAlias] = nodeInfo
-		service.nodeAliasToNetAlias[nodeAlias] = alias
 		return nil
 	})
 	if err != nil {
@@ -235,11 +232,10 @@ func (service *NodeCheckService) Verify(ctx context.Context, segment metabase.Ve
 	count := 0
 	unvetted := 0
 	for _, alias := range segment.AliasPieces {
-		if alias.Alias >= metabase.NodeAlias(len(service.nodeAliasToNetAlias)) {
+		nodeInfo, ok := service.nodeInfoByNetAlias[alias.Alias]
+		if !ok {
 			continue
 		}
-
-		nodeInfo := service.nodeInfoByNetAlias[alias.Alias]
 		if !service.config.IncludeAllNodes &&
 			(nodeInfo.disqualified || nodeInfo.exited) {
 			continue
@@ -249,8 +245,7 @@ func (service *NodeCheckService) Verify(ctx context.Context, segment metabase.Ve
 			unvetted++
 		}
 
-		netAlias := service.nodeAliasToNetAlias[alias.Alias]
-		if scratch.Include(int(netAlias)) {
+		if scratch.Include(int(nodeInfo.netAlias)) {
 			count++
 		}
 	}

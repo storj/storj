@@ -57,13 +57,16 @@ func TestDurability(t *testing.T) {
 		})
 	}
 
+	// A sparse alias must count toward its class just like the dense aliases.
+	aliases[9].Alias = 1 << 19
+
 	segment := func(nodes []*nodeselection.SelectedNode, ix ...int) (res rangedloop.Segment) {
 		var aliasPieces metabase.AliasPieces
 		var pieces []metabase.Piece
 		for n, i := range ix {
 			aliasPieces = append(aliasPieces, metabase.AliasPiece{
 				Number: uint16(n),
-				Alias:  metabase.NodeAlias(i),
+				Alias:  aliases[i].Alias,
 			})
 			pieces = append(pieces, metabase.Piece{
 				Number:      uint16(n),

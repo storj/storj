@@ -211,7 +211,7 @@ type Report struct {
 	className map[ClassID]string
 
 	// contains the available classes for each node alias.
-	classified []ClassID
+	classified metabase.NodeAliasValues[ClassID]
 
 	Class      string
 	nodeGetter NodeGetter
@@ -265,7 +265,7 @@ func (c *Report) classifyNodeAliases(aliasMap *metabase.NodeAliasMap) {
 	classes["unclassified"] = 0
 	c.className[0] = "unclassified"
 
-	c.classified = make([]ClassID, aliasMap.Max()+1)
+	c.classified = metabase.NewNodeAliasValues[ClassID](aliasMap)
 	for _, node := range c.nodes {
 		alias, ok := aliasMap.Alias(node.ID)
 		if !ok {
@@ -279,7 +279,7 @@ func (c *Report) classifyNodeAliases(aliasMap *metabase.NodeAliasMap) {
 			c.className[id] = class
 			classes[class] = id
 		}
-		c.classified[alias] = id
+		c.classified.Set(alias, id)
 	}
 }
 
@@ -361,7 +361,7 @@ type ObserverFork struct {
 	nodeIDs []storj.NodeID
 	nodes   []nodeselection.SelectedNode
 
-	classified []ClassID
+	classified metabase.NodeAliasValues[ClassID]
 	placements nodeselection.PlacementDefinitions
 }
 
@@ -408,17 +408,11 @@ func (c *ObserverFork) Process(ctx context.Context, segments []rangedloop.Segmen
 		counters := ClassGroupCounters{}
 		healthyPieceCount := 0
 		for _, piece := range s.AliasPieces {
-			if len(c.classified) <= int(piece.Alias) {
-				// this is a new node, but we can ignore it.
-				// will be included in the next execution cycle.
-				continue
-			}
-
 			if !piecesCheck.Healthy.Contains(int(piece.Number)) {
 				continue
 			}
 
-			class := c.classified[piece.Alias]
+			class := c.classified.Get(piece.Alias)
 
 			// unavailable/offline nodes were not classified
 			if class == 0 {

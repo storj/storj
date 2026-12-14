@@ -4,6 +4,8 @@
 package metabase_test
 
 import (
+	"math"
+	"math/rand/v2"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -12,6 +14,66 @@ import (
 	"storj.io/common/testrand"
 	"storj.io/storj/satellite/metabase"
 )
+
+func TestNodeAliasValuesGaps(t *testing.T) {
+	// Gaps in the sequence should not require allocating a map when
+	// populating the observer's values.
+	entries := make([]metabase.NodeAliasEntry, 128)
+	for i := range entries {
+		entries[i] = metabase.NodeAliasEntry{
+			ID:    storj.NodeID{byte(i + 1)},
+			Alias: metabase.NodeAlias(41*i + 1),
+		}
+	}
+	aliases := metabase.NewNodeAliasMap(entries)
+	var values metabase.NodeAliasValues[int32]
+	allocs := testing.AllocsPerRun(10, func() {
+		values = metabase.NewNodeAliasValues[int32](aliases)
+		for i, entry := range entries {
+			values.Set(entry.Alias, int32(i+1))
+		}
+	})
+	require.LessOrEqual(t, allocs, 1.0)
+	for i, entry := range entries {
+		require.Equal(t, int32(i+1), values.Get(entry.Alias))
+		require.Zero(t, values.Get(entry.Alias-1))
+	}
+}
+
+func TestNodeAliasMapMergeSparse(t *testing.T) {
+	first, second := testrand.NodeID(), testrand.NodeID()
+	aliases := metabase.NewNodeAliasMap([]metabase.NodeAliasEntry{{ID: first, Alias: 2}})
+	aliases.Merge(metabase.NewNodeAliasMap([]metabase.NodeAliasEntry{{ID: second, Alias: 1}}))
+	require.Equal(t, metabase.NodeAlias(2), aliases.Max())
+	nodes, missing := aliases.Nodes([]metabase.NodeAlias{1, 2, 3})
+	require.Equal(t, []storj.NodeID{second, first}, nodes)
+	require.Equal(t, []metabase.NodeAlias{3}, missing)
+}
+
+func TestNodeAliasMapMergeOverlapping(t *testing.T) {
+	zero, first, second := testrand.NodeID(), testrand.NodeID(), testrand.NodeID()
+	high, stale := testrand.NodeID(), testrand.NodeID()
+	m := metabase.NewNodeAliasMap([]metabase.NodeAliasEntry{
+		{ID: high, Alias: math.MaxInt32},
+		{ID: stale, Alias: 64},
+		{ID: zero, Alias: 0},
+	})
+	other := metabase.NewNodeAliasMap([]metabase.NodeAliasEntry{
+		{ID: second, Alias: 64},
+		{ID: first, Alias: 63},
+		{ID: high, Alias: math.MaxInt32},
+	})
+	m.Merge(other)
+
+	nodes, missing := m.Nodes([]metabase.NodeAlias{-1, 0, 62, 63, 64, 65, math.MaxInt32})
+	require.Equal(t, []storj.NodeID{zero, first, second, high}, nodes)
+	require.Equal(t, []metabase.NodeAlias{-1, 62, 65}, missing)
+	aliases, unknown := m.Aliases([]storj.NodeID{high, second, stale, first, zero})
+	require.Equal(t, []metabase.NodeAlias{math.MaxInt32, 64, 63, 0}, aliases)
+	require.Equal(t, []storj.NodeID{stale}, unknown)
+	require.Equal(t, 4, m.Size())
+	require.Equal(t, metabase.NodeAlias(math.MaxInt32), m.Max())
+}
 
 func TestNodeAliasMapNegativeEntry(t *testing.T) {
 	good, bad := testrand.NodeID(), testrand.NodeID()
@@ -314,6 +376,47 @@ func BenchmarkNodeAliasMap(b *testing.B) {
 					b.Fatal("wrong result")
 				}
 			}
+		}
+	})
+}
+
+// BenchmarkNodeAliasMapSparse exercises the whole map with gaps between aliases.
+func BenchmarkNodeAliasMapSparse(b *testing.B) {
+	// Use a single deterministic stream so each benchmark sees the same keys.
+	rng := rand.NewChaCha8([32]byte{})
+	entries := make([]metabase.NodeAliasEntry, 120000)
+	for i := range entries {
+		_, _ = rng.Read(entries[i].ID[:31])
+		entries[i].Alias = metabase.NodeAlias(41*i + 1)
+	}
+	rand.New(rng).Shuffle(len(entries), func(i, j int) { entries[i], entries[j] = entries[j], entries[i] })
+
+	b.Run("Build", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			metabase.NewNodeAliasMap(entries)
+		}
+	})
+
+	m := metabase.NewNodeAliasMap(entries)
+	b.Run("Node", func(b *testing.B) {
+		i := 0
+		for b.Loop() {
+			entry := &entries[i]
+			if id, ok := m.Node(entry.Alias); !ok || id != entry.ID {
+				b.Fatal("wrong node ID")
+			}
+			i = (i + 1) % len(entries)
+		}
+	})
+	b.Run("Alias", func(b *testing.B) {
+		i := 0
+		for b.Loop() {
+			entry := &entries[i]
+			if alias, ok := m.Alias(entry.ID); !ok || alias != entry.Alias {
+				b.Fatal("wrong alias")
+			}
+			i = (i + 1) % len(entries)
 		}
 	})
 }

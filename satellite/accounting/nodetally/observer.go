@@ -52,7 +52,7 @@ type Observer struct {
 	lastTallyTime time.Time
 	// left is indexed by node alias, and it's true for the nodes which left the
 	// network before lastTallyTime.
-	left []bool
+	left metabase.NodeAliasValues[bool]
 	Node map[metabase.NodeAlias]float64
 	// Placement contains the total stored bytes per placement. It's used for
 	// reporting only, tallies are saved per node, independent of placement.
@@ -93,24 +93,24 @@ func (observer *Observer) Start(ctx context.Context, time time.Time) (err error)
 
 // leftNodes returns the nodes (indexed by alias) which were disqualified or
 // finished a graceful exit before the given time.
-func (observer *Observer) leftNodes(ctx context.Context, before time.Time) (_ []bool, err error) {
+func (observer *Observer) leftNodes(ctx context.Context, before time.Time) (_ metabase.NodeAliasValues[bool], err error) {
 	defer mon.Task()(&ctx)(&err)
 
 	nodeIDs, err := observer.overlay.GetNodesLeftBefore(ctx, before)
 	if err != nil {
-		return nil, Error.Wrap(err)
+		return metabase.NodeAliasValues[bool]{}, Error.Wrap(err)
 	}
 
 	aliasMap, err := observer.metabaseDB.LatestNodesAliasMap(ctx)
 	if err != nil {
-		return nil, Error.Wrap(err)
+		return metabase.NodeAliasValues[bool]{}, Error.Wrap(err)
 	}
 
 	// nodes without an alias don't have any pieces, they can be ignored.
 	aliases, _ := aliasMap.Aliases(nodeIDs)
-	left := make([]bool, aliasMap.Max()+1)
+	left := metabase.NewNodeAliasValues[bool](aliasMap)
 	for _, alias := range aliases {
-		left[alias] = true
+		left.Set(alias, true)
 	}
 	mon.IntVal("nodetally_left_nodes").Observe(int64(len(aliases)))
 	return left, nil
@@ -205,14 +205,14 @@ func (observer *Observer) SetNow(nowFn func() time.Time) {
 type observerFork struct {
 	log   *zap.Logger
 	nowFn func() time.Time
-	left  []bool
+	left  metabase.NodeAliasValues[bool]
 
 	Node      map[metabase.NodeAlias]float64
 	Placement map[storj.PlacementConstraint]float64
 }
 
 // newObserverFork creates new node tally ranged loop fork.
-func newObserverFork(log *zap.Logger, nowFn func() time.Time, left []bool) *observerFork {
+func newObserverFork(log *zap.Logger, nowFn func() time.Time, left metabase.NodeAliasValues[bool]) *observerFork {
 	return &observerFork{
 		log:       log,
 		nowFn:     nowFn,
@@ -265,5 +265,5 @@ func (partial *observerFork) processSegment(now time.Time, segment rangedloop.Se
 // hasLeft returns true if the node was disqualified or finished a graceful exit
 // before the start of the tally interval.
 func (partial *observerFork) hasLeft(alias metabase.NodeAlias) bool {
-	return int(alias) < len(partial.left) && partial.left[alias]
+	return partial.left.Get(alias)
 }

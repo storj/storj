@@ -4,69 +4,167 @@
 package metabase
 
 import (
+	"math/bits"
+
 	"storj.io/common/storj"
 	"storj.io/storj/shared/nodeidmap"
 )
 
-// NodeAliasMap contains bidirectional mapping between node ID and a NodeAlias.
-//
-// The node ID to NodeAlias lookup is implemented as a map of 4-byte node ID
-// prefixes to a linked list of node ID/alias pairs, so that the whole ID
-// does not need to be hashed with each lookup.
+// NodeAliasValues stores observer values by alias, with a map for outliers.
+type NodeAliasValues[T any] struct {
+	dense  []T
+	sparse map[NodeAlias]T
+}
+
+// NewNodeAliasValues covers gaps in the alias sequence so observers can
+// use a slice lookup for each piece. Like the alias bitmap, cover at most
+// 64 aliases per node, plus the slot for alias zero.
+func NewNodeAliasValues[T any](aliases *NodeAliasMap) NodeAliasValues[T] {
+	if aliases.Size() == 0 {
+		return NodeAliasValues[T]{}
+	}
+	limit := min(int64(aliases.Max()), 64*int64(aliases.Size()))
+	return NodeAliasValues[T]{dense: make([]T, limit+1)}
+}
+
+// Set assigns a value to a nonnegative alias.
+func (v *NodeAliasValues[T]) Set(alias NodeAlias, value T) {
+	if alias < 0 {
+		return
+	}
+	if int(alias) < len(v.dense) {
+		v.dense[alias] = value
+		return
+	}
+	if v.sparse == nil {
+		v.sparse = make(map[NodeAlias]T)
+	}
+	v.sparse[alias] = value
+}
+
+// Get returns the stored value or the zero value for an unknown alias.
+func (v *NodeAliasValues[T]) Get(alias NodeAlias) T {
+	if uint(alias) < uint(len(v.dense)) {
+		return v.dense[alias]
+	}
+	return v.sparse[alias]
+}
+
+// NodeAliasMap contains bidirectional mappings between node IDs and aliases.
+// Snapshots share immutable data. Merge replaces the receiver's snapshot.
 type NodeAliasMap struct {
-	node  []storj.NodeID
-	alias nodeidmap.Map[NodeAlias]
+	entries  []NodeAliasEntry
+	blocks   []aliasBlock
+	outliers map[NodeAlias]uint32
+	maxAlias NodeAlias
+	alias    nodeidmap.Map[NodeAlias]
+}
+
+// An aliasBlock covers 64 consecutive aliases. Each set bit accounts for
+// one entry, starting at base, in increasing alias order.
+type aliasBlock struct {
+	present uint64
+	base    uint32
 }
 
 // NewNodeAliasMap creates a new alias map, ignoring entries with negative aliases.
 func NewNodeAliasMap(entries []NodeAliasEntry) *NodeAliasMap {
-	m := &NodeAliasMap{
-		node:  make([]storj.NodeID, len(entries)),
-		alias: nodeidmap.MakeSized[NodeAlias](len(entries)),
+	return newNodeAliasMap(entries, nil)
+}
+
+func newNodeAliasMap(entries []NodeAliasEntry, previous *NodeAliasMap) *NodeAliasMap {
+	m := &NodeAliasMap{maxAlias: -1}
+	var old []NodeAliasEntry
+	if previous != nil {
+		old = previous.entries
+		m.maxAlias = previous.maxAlias
 	}
-	for _, e := range entries {
-		if e.Alias < 0 {
-			continue
+	for i := range entries {
+		m.maxAlias = max(m.maxAlias, entries[i].Alias)
+	}
+
+	// Limit the bitmap to one word per input entry. A single high alias
+	// should never force us to allocate space for all preceding aliases.
+	blockCount := min((int(m.maxAlias)>>6)+1, len(entries)+len(old))
+	m.blocks = make([]aliasBlock, blockCount)
+	groups := [2][]NodeAliasEntry{entries, old}
+	for _, group := range groups {
+		for i := range group {
+			a := group[i].Alias
+			if a < 0 {
+				continue
+			}
+			if int(a>>6) < blockCount {
+				m.blocks[a>>6].present |= uint64(1) << (a & 63)
+			} else {
+				if m.outliers == nil {
+					m.outliers = make(map[NodeAlias]uint32)
+				}
+				m.outliers[a] = 0
+			}
 		}
-		m.setNode(e.Alias, e.ID)
-		m.setAlias(e.ID, e.Alias)
+	}
+
+	// Count each alias once, even when a refresh overlaps the old snapshot.
+	var count uint32
+	for i := range m.blocks {
+		m.blocks[i].base = count
+		count += uint32(bits.OnesCount64(m.blocks[i].present))
+	}
+	for a := range m.outliers {
+		m.outliers[a] = count
+		count++
+	}
+
+	m.entries = make([]NodeAliasEntry, count)
+	for _, group := range groups {
+		for _, entry := range group {
+			if entry.Alias >= 0 {
+				pos, _ := m.position(entry.Alias)
+				m.entries[pos] = entry
+			}
+		}
+	}
+	m.alias = nodeidmap.MakeSized[NodeAlias](len(m.entries))
+	for _, entry := range m.entries {
+		m.alias.Store(entry.ID, entry.Alias)
 	}
 	return m
 }
 
-// setNode sets a value in `m.node` and increases the size when necessary.
-func (m *NodeAliasMap) setNode(alias NodeAlias, value storj.NodeID) {
-	if int(alias) >= len(m.node) {
-		m.node = append(m.node, make([]storj.NodeID, int(alias)-len(m.node)+1)...)
-	}
-	m.node[alias] = value
-}
-
-// setAlias sets a value in `m.alias`.
-func (m *NodeAliasMap) setAlias(id storj.NodeID, alias NodeAlias) {
-	m.alias.Store(id, alias)
-}
-
-// Merge merges the other map into m.
+// Merge adds the entries in other to m. For overlapping aliases, other wins.
 func (m *NodeAliasMap) Merge(other *NodeAliasMap) {
-	for k, v := range other.node {
-		if !v.IsZero() {
-			m.setNode(NodeAlias(k), v)
-		}
+	if other.Size() == 0 {
+		return
+	}
+	if m.Size() == 0 {
+		*m = *other
+		return
+	}
+	*m = *newNodeAliasMap(m.entries, other)
+}
+
+func (m *NodeAliasMap) position(alias NodeAlias) (uint32, bool) {
+	block := uint(alias) >> 6
+	if block >= uint(len(m.blocks)) {
+		pos, ok := m.outliers[alias]
+		return pos, ok
 	}
 
-	m.alias.Add(other.alias, func(_, new NodeAlias) NodeAlias {
-		return new
-	})
+	b := m.blocks[block]
+	bit := uint64(1) << (alias & 63)
+	// Count the aliases preceding this one within the block.
+	return b.base + uint32(bits.OnesCount64(b.present&(bit-1))), b.present&bit != 0
 }
 
 // Node returns NodeID for the given alias.
-func (m *NodeAliasMap) Node(alias NodeAlias) (x storj.NodeID, ok bool) {
-	if alias < 0 || int(alias) >= len(m.node) {
+func (m *NodeAliasMap) Node(alias NodeAlias) (storj.NodeID, bool) {
+	pos, ok := m.position(alias)
+	if !ok {
 		return storj.NodeID{}, false
 	}
-	v := m.node[alias]
-	return v, !v.IsZero()
+	id := m.entries[pos].ID
+	return id, !id.IsZero()
 }
 
 // Alias returns alias for the given node ID.
@@ -130,5 +228,5 @@ func (m *NodeAliasMap) Size() int {
 
 // Max returns the largest node alias in this map, -1 otherwise. Contrast with Size.
 func (m *NodeAliasMap) Max() NodeAlias {
-	return NodeAlias(len(m.node) - 1)
+	return m.maxAlias
 }

@@ -178,14 +178,9 @@ func (cache *NodeAliasCache) refresh(ctx context.Context, missingNodes []storj.N
 		}
 	}
 
-	// Since we never remove node aliases we can assume that the alias map that contains more
-	// entries is the latest one.
-	//
-	// Note: we merge the maps here rather than directly replacing.
-	// This is not ideal from performance side, however it should reduce possible consistency issues.
-
-	xs := NewNodeAliasMap(entries)
-	xs.Merge(latest)
+	// Aliases are never removed. Build one snapshot from both sets so a
+	// partial refresh cannot discard aliases we've already cached.
+	xs := newNodeAliasMap(entries, latest)
 	cache.latest.Store(xs)
 
 	return xs, nil

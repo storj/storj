@@ -21,6 +21,38 @@ import (
 	"storj.io/storj/satellite/metabase/metabasetest"
 )
 
+func TestNodeAliasCacheSparseAliases(t *testing.T) {
+	// Using the largest alias as a slice bound would allocate 16 MiB of
+	// node IDs in either the cache or the observer for this single entry.
+	const high metabase.NodeAlias = 1 << 19
+	first, second := testrand.NodeID(), testrand.NodeID()
+	db := &NodeAliasDB{entries: []metabase.NodeAliasEntry{{ID: first, Alias: high}}}
+	cache := metabase.NewNodeAliasCache(db, false)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	snapshot, err := cache.Latest(t.Context())
+	require.NoError(t, err)
+	values := metabase.NewNodeAliasValues[storj.NodeID](snapshot)
+	values.Set(high, first)
+	runtime.ReadMemStats(&after)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(8<<20))
+	require.Equal(t, first, values.Get(high))
+	require.Zero(t, values.Get(high-1))
+	require.Equal(t, high, snapshot.Max())
+	node, ok := snapshot.Node(high)
+	require.True(t, ok)
+	require.Equal(t, first, node)
+
+	db.entries = append(db.entries, metabase.NodeAliasEntry{ID: second, Alias: 1})
+	nodes, err := cache.Nodes(t.Context(), []metabase.NodeAlias{1, high})
+	require.NoError(t, err)
+	require.Equal(t, []storj.NodeID{second, first}, nodes)
+	aliases, err := cache.Aliases(t.Context(), nodes)
+	require.NoError(t, err)
+	require.Equal(t, []metabase.NodeAlias{1, high}, aliases)
+}
+
 func TestNodeAliasCacheInvalidRefresh(t *testing.T) {
 	good, bad := testrand.NodeID(), testrand.NodeID()
 	db := &NodeAliasDB{entries: []metabase.NodeAliasEntry{{ID: good, Alias: 1}}}

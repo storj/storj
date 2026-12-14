@@ -26,7 +26,7 @@ type AllowNodes struct {
 	filter     nodeselection.NodeFilter
 	db         overlay.DB
 	metabaseDB *metabase.DB
-	whiteList  []bool
+	whiteList  metabase.NodeAliasValues[bool]
 }
 
 // NewFilteredNodes creates a new AllowNodes.
@@ -50,18 +50,13 @@ func (f *AllowNodes) Reload(ctx context.Context) error {
 		return err
 	}
 
-	maxAlias := aliasMap.Max()
-	if maxAlias == -1 {
-		return nil
-	}
-
-	f.whiteList = make([]bool, maxAlias+1)
+	f.whiteList = metabase.NewNodeAliasValues[bool](aliasMap)
 
 	for _, node := range nodes {
 		if f.filter.Match(&node) {
 			alias, found := aliasMap.Alias(node.ID)
 			if found {
-				f.whiteList[alias] = true
+				f.whiteList.Set(alias, true)
 			}
 		}
 	}
@@ -70,7 +65,7 @@ func (f *AllowNodes) Reload(ctx context.Context) error {
 
 // Match implements AuditedNodes interface.
 func (f *AllowNodes) Match(alias metabase.NodeAlias) bool {
-	return f.whiteList[alias]
+	return f.whiteList.Get(alias)
 }
 
 // AllNodes is a AuditedNodes that includes all nodes.
