@@ -61,6 +61,17 @@ func TestFullMigration(t *testing.T) {
 	}, migration)
 }
 
+func TestUnversionedLocationsWithSameConcatenation(t *testing.T) {
+	metabasetest.Run(t, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
+		first, second := metabasetest.RandObjectStream(), metabasetest.RandObjectStream()
+		second.ProjectID = first.ProjectID
+		first.BucketName, first.ObjectKey = "abc", "def"
+		second.BucketName, second.ObjectKey = "abcd", "ef"
+		metabasetest.CreateObject(ctx, t, db, first, 0)
+		metabasetest.CreateObject(ctx, t, db, second, 0)
+	})
+}
+
 func TestDisallowDoubleUnversioned(t *testing.T) {
 	metabasetest.Run(t, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
 		// This checks that TestingUniqueUnversioned=true indeed works as needed.

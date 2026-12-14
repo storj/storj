@@ -112,24 +112,20 @@ func (t *TiDBAdapter) TestMigrateToLatest(ctx context.Context) error {
 	if t.config != nil && t.config.TestingUniqueUnversioned {
 		// TiDB does not support partial unique indexes (i.e. ... WHERE status
 		// IN (...)) like PostgreSQL does. We emulate the same constraint with
-		// a virtual generated column that is non-NULL only for unversioned
+		// a virtual generated column that is 1 only for unversioned
 		// statuses (3=committed unversioned, 6=unversioned delete marker)
 		// plus a regular UNIQUE index on it. Multiple NULL values are
 		// permitted by a UNIQUE index per the SQL standard, so this only
 		// forbids two unversioned rows at the same
 		// (project_id, bucket_name, object_key).
-		//
-		// The column width 4080 = 16 (project_id) + 64 (bucket_name) +
-		// 4000 (object_key) is the worst-case CONCAT length.
 		stmts := []string{
 			`ALTER TABLE objects
-				ADD COLUMN unversioned_uniqueness VARBINARY(4080) AS (
-					CASE WHEN status IN (3, 6)
-						THEN CONCAT(project_id, bucket_name, object_key)
-						ELSE NULL END
+				ADD COLUMN unversioned_uniqueness TINYINT AS (
+					CASE WHEN status IN (3, 6) THEN 1 END
 				) VIRTUAL`,
 			`ALTER TABLE objects
-				ADD UNIQUE INDEX objects_one_unversioned_per_location (unversioned_uniqueness)`,
+				ADD UNIQUE INDEX objects_one_unversioned_per_location
+					(project_id, bucket_name, object_key, unversioned_uniqueness)`,
 		}
 		for _, stmt := range stmts {
 			if _, err := t.db.ExecContext(ctx, stmt); err != nil {
