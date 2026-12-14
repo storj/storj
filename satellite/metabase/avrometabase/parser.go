@@ -5,6 +5,7 @@ package avrometabase
 
 import (
 	"context"
+	"math"
 	"time"
 
 	"github.com/zeebo/errs"
@@ -277,6 +278,9 @@ func NodeAliasFromRecord(ctx context.Context, recMap map[string]any) (entry meta
 			return err
 		}),
 		int64AsType(recMap, "node_alias", func(value int64) error {
+			if value < 0 || value > math.MaxInt32 {
+				return errs.New("invalid node alias: %d", value)
+			}
 			entry.Alias = metabase.NodeAlias(value)
 			return nil
 		}),

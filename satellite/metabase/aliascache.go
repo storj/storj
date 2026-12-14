@@ -156,7 +156,7 @@ func (cache *NodeAliasCache) refresh(ctx context.Context, missingNodes []storj.N
 	}
 
 	var entries []NodeAliasEntry
-	if cache.fullRefresh || latest == nil || latest.Size() == 0 {
+	if cache.fullRefresh || latest == nil || latest.Size() == 0 || (missingNodes == nil && missingAliases == nil) {
 		entries, err = cache.db.ListNodeAliases(ctx)
 		if err != nil {
 			return nil, err
@@ -168,6 +168,13 @@ func (cache *NodeAliasCache) refresh(ctx context.Context, missingNodes []storj.N
 		})
 		if err != nil {
 			return nil, err
+		}
+	}
+
+	// Do not publish a partial snapshot if the database returned an invalid alias.
+	for _, entry := range entries {
+		if entry.Alias < 0 {
+			return nil, Error.New("invalid node alias: %d", entry.Alias)
 		}
 	}
 

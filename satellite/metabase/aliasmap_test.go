@@ -13,6 +13,20 @@ import (
 	"storj.io/storj/satellite/metabase"
 )
 
+func TestNodeAliasMapNegativeEntry(t *testing.T) {
+	good, bad := testrand.NodeID(), testrand.NodeID()
+	aliases := metabase.NewNodeAliasMap([]metabase.NodeAliasEntry{
+		{ID: bad, Alias: -1},
+		{ID: good, Alias: 1},
+	})
+	require.Equal(t, 1, aliases.Size())
+	_, ok := aliases.Alias(bad)
+	require.False(t, ok)
+	node, ok := aliases.Node(1)
+	require.True(t, ok)
+	require.Equal(t, good, node)
+}
+
 func TestNodeAliasMap(t *testing.T) {
 	n1 := testrand.NodeID()
 	n2 := testrand.NodeID()
@@ -67,6 +81,11 @@ func TestNodeAliasMap(t *testing.T) {
 	})
 	require.NotNil(t, m)
 	require.Equal(t, 3, m.Size())
+
+	require.NotPanics(t, func() {
+		_, ok := m.Node(-1)
+		require.False(t, ok)
+	})
 
 	testNodes := []struct {
 		in      []metabase.NodeAlias

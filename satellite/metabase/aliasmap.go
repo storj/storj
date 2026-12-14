@@ -18,13 +18,16 @@ type NodeAliasMap struct {
 	alias nodeidmap.Map[NodeAlias]
 }
 
-// NewNodeAliasMap creates a new alias map from the given entries.
+// NewNodeAliasMap creates a new alias map, ignoring entries with negative aliases.
 func NewNodeAliasMap(entries []NodeAliasEntry) *NodeAliasMap {
 	m := &NodeAliasMap{
 		node:  make([]storj.NodeID, len(entries)),
 		alias: nodeidmap.MakeSized[NodeAlias](len(entries)),
 	}
 	for _, e := range entries {
+		if e.Alias < 0 {
+			continue
+		}
 		m.setNode(e.Alias, e.ID)
 		m.setAlias(e.ID, e.Alias)
 	}
@@ -59,7 +62,7 @@ func (m *NodeAliasMap) Merge(other *NodeAliasMap) {
 
 // Node returns NodeID for the given alias.
 func (m *NodeAliasMap) Node(alias NodeAlias) (x storj.NodeID, ok bool) {
-	if int(alias) >= len(m.node) {
+	if alias < 0 || int(alias) >= len(m.node) {
 		return storj.NodeID{}, false
 	}
 	v := m.node[alias]

@@ -7,7 +7,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"encoding/binary"
-	"reflect"
+	"math"
 )
 
 // AliasPieces is a slice of AliasPiece.
@@ -151,7 +151,7 @@ func (aliases *AliasPieces) SetBytes(data []byte) error {
 		for k := 0; k < aliasCount; k++ {
 			v, n := binary.Uvarint(data[p:])
 			p += n
-			if n <= 0 {
+			if n <= 0 || v > math.MaxInt32 {
 				return Error.New("invalid alias pieces data")
 			}
 			*aliases = append(*aliases, AliasPiece{
@@ -167,16 +167,10 @@ func (aliases *AliasPieces) SetBytes(data []byte) error {
 
 // Scan implements the database/sql Scanner interface.
 func (aliases *AliasPieces) Scan(src any) error {
-	if src == nil {
-		*aliases = nil
-		return nil
-	}
-	if reflect.ValueOf(src).IsNil() {
-		*aliases = nil
-		return nil
-	}
-
 	switch src := src.(type) {
+	case nil:
+		*aliases = nil
+		return nil
 	case []byte:
 		return aliases.SetBytes(src)
 	default:

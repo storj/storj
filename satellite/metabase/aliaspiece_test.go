@@ -4,6 +4,7 @@
 package metabase_test
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math/rand"
 	"sort"
@@ -131,6 +132,21 @@ func TestAliasPieces_Errors(t *testing.T) {
 
 	err = aliases.SetBytes([]byte{1, 0xFF})
 	require.EqualError(t, err, "metabase: invalid alias pieces data")
+
+	err = aliases.SetBytes(binary.AppendUvarint([]byte{1, 0b00001_000}, 1<<31))
+	require.Error(t, err)
+}
+
+func TestAliasPiecesScan(t *testing.T) {
+	var aliases metabase.AliasPieces
+	for _, src := range []any{nil, []byte(nil)} {
+		aliases = metabase.AliasPieces{{Alias: 1}}
+		require.NoError(t, aliases.Scan(src))
+		require.Nil(t, aliases)
+	}
+	require.NotPanics(t, func() {
+		require.Error(t, aliases.Scan("invalid"))
+	})
 }
 
 func BenchmarkAliasPiecesBytes(b *testing.B) {

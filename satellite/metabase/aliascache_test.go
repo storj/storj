@@ -21,6 +21,26 @@ import (
 	"storj.io/storj/satellite/metabase/metabasetest"
 )
 
+func TestNodeAliasCacheInvalidRefresh(t *testing.T) {
+	good, bad := testrand.NodeID(), testrand.NodeID()
+	db := &NodeAliasDB{entries: []metabase.NodeAliasEntry{{ID: good, Alias: 1}}}
+	cache := metabase.NewNodeAliasCache(db, false)
+	_, err := cache.Latest(t.Context())
+	require.NoError(t, err)
+
+	db.entries = append(db.entries, metabase.NodeAliasEntry{ID: bad, Alias: -1})
+	_, err = cache.Aliases(t.Context(), []storj.NodeID{bad})
+	require.ErrorContains(t, err, "invalid node alias")
+	_, err = cache.Latest(t.Context())
+	require.ErrorContains(t, err, "invalid node alias")
+
+	// A failed refresh must leave the previous mapping usable.
+	db.SetFail(errors.New("unavailable"))
+	nodes, err := cache.Nodes(t.Context(), []metabase.NodeAlias{1})
+	require.NoError(t, err)
+	require.Equal(t, []storj.NodeID{good}, nodes)
+}
+
 func TestNodeAliasCache(t *testing.T) {
 	t.Run("missing aliases", func(t *testing.T) {
 		ctx := testcontext.New(t)
@@ -178,6 +198,23 @@ func TestNodeAliasCache_DB(t *testing.T) {
 			nodes, err := cache.Nodes(ctx, aliases)
 			require.NoError(t, err)
 			require.Equal(t, []storj.NodeID{n1, n2}, nodes)
+		})
+
+		t.Run("latest includes new aliases", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+			first, second := testrand.NodeID(), testrand.NodeID()
+			require.NoError(t, db.EnsureNodeAliases(ctx, metabase.EnsureNodeAliases{Nodes: []storj.NodeID{first}}))
+			before, err := db.LatestNodesAliasMap(ctx)
+			require.NoError(t, err)
+			require.Equal(t, 1, before.Size())
+
+			require.NoError(t, db.EnsureNodeAliases(ctx, metabase.EnsureNodeAliases{Nodes: []storj.NodeID{second}}))
+			after, err := db.LatestNodesAliasMap(ctx)
+			require.NoError(t, err)
+			_, found := after.Alias(second)
+			require.True(t, found)
+			_, found = before.Alias(second)
+			require.False(t, found)
 		})
 	})
 }
