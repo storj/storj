@@ -6,6 +6,7 @@ package metabase
 import (
 	"bytes"
 	"context"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -83,14 +84,15 @@ func (c *iterSQLCache) get(shape iterShape, rebinder sqlRebinder, build func() s
 type sqlObjectIterator struct {
 	adapter Adapter
 
-	projectID   uuid.UUID
-	bucketName  BucketName
-	pending     bool
-	prefix      ObjectKey
-	prefixLimit ObjectKey
-	delimiter   ObjectKey
-	batchSize   int
-	recursive   bool
+	projectID    uuid.UUID
+	bucketName   BucketName
+	pending      bool
+	prefix       ObjectKey
+	prefixLimit  ObjectKey
+	delimiter    ObjectKey
+	batchSize    int
+	recursive    bool
+	firstVersion Version // version boundary when skipping to the next key
 
 	// keyProbe bounds each descending batch scan with a key-probe subquery;
 	// set only on TiDB in the key-probe list mode.
@@ -214,8 +216,12 @@ func iterateAllVersionsWithStatusAscending(ctx context.Context, adapter Adapter,
 	// start from either the cursor or prefix, depending on which is larger
 	if LessObjectKey(cursor.Key, opts.Prefix) {
 		cursor.Key = opts.Prefix
-		cursor.Version = -1
 		cursor.Inclusive = true
+	}
+	if cursor.Inclusive {
+		// A prefix or folder successor starts at the first version of its key,
+		// including pending objects with negative versions.
+		cursor.Version = math.MinInt64
 	}
 
 	batchSize := opts.BatchSize
@@ -302,20 +308,17 @@ func (it *objectsIterator) Next(ctx context.Context, item *ObjectEntry) bool {
 
 	// TODO: implement this on the database side
 
-	// skip until we are past the prefix we returned before.
-	if it.ignorePrefix != "" {
-		for strings.HasPrefix(string(item.ObjectKey), string(it.ignorePrefix)) {
-			if !it.next(ctx, item) {
-				return false
-			}
-		}
-		it.ignorePrefix = ""
-	} else {
-		ok := it.next(ctx, item)
-		if !ok {
+	// Read the next row before checking the previous prefix. The caller
+	// can pass a different destination on every call.
+	for {
+		if !it.next(ctx, item) {
 			return false
 		}
+		if it.ignorePrefix == "" || !strings.HasPrefix(string(item.ObjectKey), string(it.ignorePrefix)) {
+			break
+		}
 	}
+	it.ignorePrefix = ""
 
 	// should this be treated as a prefix?
 	p := strings.Index(string(item.ObjectKey), string(it.delimiter))
@@ -345,8 +348,13 @@ func (it *objectsIterator) next(ctx context.Context, item *ObjectEntry) bool {
 // newSQLObjectIterator builds an sqlObjectIterator from options. Caller
 // must set doNextQuery and prime curRows before returning.
 func newSQLObjectIterator(adapter Adapter, opts ObjectIteratorOptions) *sqlObjectIterator {
+	firstVersion := MaxVersion
+	if opts.Mode == ObjectIteratorModeAllVersionsAscending {
+		firstVersion = math.MinInt64
+	}
 	return &sqlObjectIterator{
-		adapter: adapter,
+		firstVersion: firstVersion,
+		adapter:      adapter,
 
 		projectID:   opts.ProjectID,
 		bucketName:  opts.BucketName,
@@ -392,13 +400,16 @@ func (it *sqlObjectIterator) Next(ctx context.Context, dst *ObjectEntry) (bool, 
 					// no objects can come after the current folder
 					return false, nil
 				}
-				it.cursor.Key = it.prefix + skipPrefix
-				it.cursor.StreamID = uuid.UUID{}
-				it.cursor.Version = MaxVersion
+				it.cursor = ObjectsIteratorCursor{
+					Key:       it.prefix + skipPrefix,
+					Version:   it.firstVersion,
+					Inclusive: true,
+				}
 			}
 		}
 
 		rows, err := it.doNextQuery(ctx, it)
+		it.cursor.Inclusive = false
 		if err != nil {
 			return false, err
 		}
@@ -799,10 +810,6 @@ func (it *sqlObjectIterator) scanItem(item *ObjectEntry) (err error) {
 		)
 	}
 
-	if it.includeChecksum {
-		fields = append(fields, &item.Checksum)
-	}
-
 	var isEncryptedETag bool
 	var etagOrMetadata []byte
 
@@ -811,6 +818,10 @@ func (it *sqlObjectIterator) scanItem(item *ObjectEntry) (err error) {
 			&isEncryptedETag,
 			&etagOrMetadata,
 		)
+	}
+
+	if it.includeChecksum {
+		fields = append(fields, &item.Checksum)
 	}
 
 	err = it.curRows.Scan(fields...)

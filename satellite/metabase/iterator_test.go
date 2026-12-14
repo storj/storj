@@ -808,7 +808,7 @@ func TestIterateObjectsWithStatus(t *testing.T) {
 			for i, inc := range []struct{ eTag, customMetadata bool }{
 				{true, false}, {false, true}, {true, true},
 			} {
-				userData := metabasetest.RandEncryptedUserData()
+				userData := metabasetest.RandEncryptedUserDataWithChecksum()
 				if !inc.customMetadata {
 					userData.EncryptedMetadata = nil
 				}
@@ -845,7 +845,7 @@ func TestIterateObjectsWithStatus(t *testing.T) {
 			// Expect only EncryptedETag to be returned.
 			expectedEntries[2].EncryptedMetadata = nil
 
-			metabasetest.IterateObjectsWithStatus{
+			step := metabasetest.IterateObjectsWithStatus{
 				Opts: metabase.IterateObjectsWithStatus{
 					ProjectID:                   projectID,
 					BucketName:                  bucketName,
@@ -855,9 +855,17 @@ func TestIterateObjectsWithStatus(t *testing.T) {
 					IncludeCustomMetadata:       false,
 					IncludeETag:                 false,
 					IncludeETagOrCustomMetadata: true,
+					IncludeChecksum:             true,
 				},
 				Result: expectedEntries,
-			}.Check(ctx, t, db)
+			}
+			step.Check(ctx, t, db)
+
+			step.Opts.IncludeChecksum = false
+			for i := range step.Result {
+				step.Result[i].Checksum = metabase.Checksum{}
+			}
+			step.Check(ctx, t, db)
 		})
 
 		t.Run("verify-cursor-continuation", func(t *testing.T) {
@@ -1969,6 +1977,39 @@ func TestIterateObjectsWithStatus(t *testing.T) {
 // Should be removed when metabase.ListingObjects performance issues will be fixed.
 func TestIterateObjectsWithStatusAscending(t *testing.T) {
 	metabasetest.Run(t, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
+		t.Run("folder successor", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+			obj := metabasetest.RandObjectStream()
+			createObjectsWithKeys(ctx, t, db, obj.ProjectID, obj.BucketName, []metabase.ObjectKey{"d/one", "d0"})
+
+			opts := metabase.IterateObjectsWithStatus{ProjectID: obj.ProjectID, BucketName: obj.BucketName, BatchSize: 1}
+			var entries metabasetest.IterateCollector
+			require.NoError(t, db.IterateObjectsAllVersionsWithStatusAscending(ctx, opts, entries.Add))
+			require.Len(t, entries, 2)
+			require.Equal(t, metabase.ObjectKey("d/"), entries[0].ObjectKey)
+			require.Equal(t, metabase.ObjectKey("d0"), entries[1].ObjectKey)
+
+			opts.Cursor.Key = "d/"
+			var resumed metabasetest.IterateCollector
+			require.NoError(t, db.IterateObjectsAllVersionsWithStatusAscending(ctx, opts, resumed.Add))
+			require.Equal(t, entries[1:], resumed)
+		})
+
+		t.Run("pending version at prefix", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+			obj := metabasetest.RandObjectStream()
+			obj.Version = -42
+			metabasetest.CreatePendingObject(ctx, t, db, obj, 0)
+
+			var entries metabasetest.IterateCollector
+			require.NoError(t, db.IterateObjectsAllVersionsWithStatusAscending(ctx, metabase.IterateObjectsWithStatus{
+				ProjectID: obj.ProjectID, BucketName: obj.BucketName, Prefix: obj.ObjectKey, Pending: true, Recursive: true,
+			}, entries.Add))
+			require.Len(t, entries, 1)
+			require.Equal(t, obj.Version, entries[0].Version)
+			require.Empty(t, entries[0].ObjectKey)
+		})
+
 		t.Run("invalid arguments", func(t *testing.T) {
 			t.Run("ProjectID missing", func(t *testing.T) {
 				metabasetest.IterateObjectsWithStatusAscending{
@@ -2737,7 +2778,7 @@ func TestIterateObjectsWithStatusAscending(t *testing.T) {
 			for i, inc := range []struct{ eTag, customMetadata bool }{
 				{true, false}, {false, true}, {true, true},
 			} {
-				userData := metabasetest.RandEncryptedUserData()
+				userData := metabasetest.RandEncryptedUserDataWithChecksum()
 				if !inc.customMetadata {
 					userData.EncryptedMetadata = nil
 				}
@@ -2774,7 +2815,7 @@ func TestIterateObjectsWithStatusAscending(t *testing.T) {
 			// Expect only EncryptedETag to be returned.
 			expectedEntries[2].EncryptedMetadata = nil
 
-			metabasetest.IterateObjectsWithStatusAscending{
+			step := metabasetest.IterateObjectsWithStatusAscending{
 				Opts: metabase.IterateObjectsWithStatus{
 					ProjectID:                   projectID,
 					BucketName:                  bucketName,
@@ -2784,9 +2825,17 @@ func TestIterateObjectsWithStatusAscending(t *testing.T) {
 					IncludeCustomMetadata:       false,
 					IncludeETag:                 false,
 					IncludeETagOrCustomMetadata: true,
+					IncludeChecksum:             true,
 				},
 				Result: expectedEntries,
-			}.Check(ctx, t, db)
+			}
+			step.Check(ctx, t, db)
+
+			step.Opts.IncludeChecksum = false
+			for i := range step.Result {
+				step.Result[i].Checksum = metabase.Checksum{}
+			}
+			step.Check(ctx, t, db)
 		})
 
 		t.Run("verify-cursor-continuation", func(t *testing.T) {
@@ -3887,6 +3936,28 @@ func TestIterateObjectsWithStatusAscending(t *testing.T) {
 				),
 			}.Check(ctx, t, db)
 		})
+	})
+}
+
+func TestIterateObjectsFreshDestination(t *testing.T) {
+	metabasetest.Run(t, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
+		obj := metabasetest.RandObjectStream()
+		createObjectsWithKeys(ctx, t, db, obj.ProjectID, obj.BucketName, []metabase.ObjectKey{"d/one", "d/two", "d0"})
+		var keys []metabase.ObjectKey
+		err := db.IterateObjectsAllVersionsWithStatus(ctx, metabase.IterateObjectsWithStatus{
+			ProjectID:  obj.ProjectID,
+			BucketName: obj.BucketName,
+		}, func(ctx context.Context, it metabase.ObjectsIterator) error {
+			for {
+				var item metabase.ObjectEntry
+				if !it.Next(ctx, &item) {
+					return nil
+				}
+				keys = append(keys, item.ObjectKey)
+			}
+		})
+		require.NoError(t, err)
+		require.Equal(t, []metabase.ObjectKey{"d/", "d0"}, keys)
 	})
 }
 
