@@ -558,11 +558,22 @@ func (endpoint *Endpoint) DeleteObjects(ctx context.Context, req *pb.DeleteObjec
 				BucketName:      string(req.Bucket),
 				Placement:       bucket.Placement,
 				ObjectsFunc: func() []metabase.DeleteObjectsInfo {
+					// The latest and an explicit version can name the same deletion.
+					type removal struct {
+						key     metabase.ObjectKey
+						version metabase.StreamVersionID
+					}
+					seen := make(map[removal]bool)
 					var removedObjects []metabase.DeleteObjectsInfo
 					for _, item := range deleteObjectsResult.Items {
 						if item.Removed == nil {
 							continue
 						}
+						id := removal{item.ObjectKey, item.Removed.StreamVersionID}
+						if seen[id] {
+							continue
+						}
+						seen[id] = true
 						removedObjects = append(removedObjects, *item.Removed)
 					}
 					return removedObjects

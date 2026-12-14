@@ -675,13 +675,15 @@ func TestDeleteObjects(t *testing.T) {
 				// The last committed item removes the null object and adds a delete marker.
 				lastCommitted := result.Items[0]
 				require.NotNil(t, lastCommitted.Marker)
+				require.NotNil(t, lastCommitted.Removed)
+				require.Equal(t, nullObj.StreamVersionID(), lastCommitted.Removed.StreamVersionID)
+				require.Equal(t, int64(nullObj.SegmentCount), result.DeletedSegmentCount)
 
 				// The null version item must not remove the marker added by the same request.
 				nullItem := result.Items[1]
-				if nullItem.Removed != nil {
-					require.NotEqual(t, lastCommitted.Marker.StreamVersionID, nullItem.Removed.StreamVersionID,
-						"null version item removed the delete marker created by the same request")
-				}
+				require.True(t, nullItem.RequestedNullVersion)
+				require.Equal(t, storj.DeleteObjectsStatusOK, nullItem.Status)
+				require.Equal(t, lastCommitted.Removed, nullItem.Removed)
 
 				// The object must stay deleted: the older versioned version must not become the latest again.
 				_, err = db.GetObjectLastCommitted(ctx, metabase.GetObjectLastCommitted{

@@ -2142,7 +2142,13 @@ func TestEndpoint_DeleteObject_MinimumRetentionCharges(t *testing.T) {
 				})
 			}
 
-			_, err = sat.Metainfo.Endpoint.DeleteObjects(ctx, &pb.DeleteObjectsRequest{
+			// Request the first object as both the latest and an exact version.
+			// Both requests should succeed, with only one charge for the object.
+			deleteItems = append(deleteItems, &pb.DeleteObjectsRequestItem{
+				EncryptedObjectKey: []byte(objects[0].ObjectKey),
+				ObjectVersion:      objects[0].StreamVersionID().Bytes(),
+			})
+			resp, err := sat.Metainfo.Endpoint.DeleteObjects(ctx, &pb.DeleteObjectsRequest{
 				Header: &pb.RequestHeader{
 					ApiKey: project.RawAPIKey.SerializeRaw(),
 				},
@@ -2150,6 +2156,10 @@ func TestEndpoint_DeleteObject_MinimumRetentionCharges(t *testing.T) {
 				Items:  deleteItems,
 			})
 			require.NoError(t, err)
+			require.Len(t, resp.Items, len(objectKeys)+1)
+			for _, item := range resp.Items {
+				require.NotNil(t, item.Removed)
+			}
 
 			charges, _, err := sat.DB.RetentionRemainderCharges().GetUnbilledCharges(ctx, options)
 			require.NoError(t, err)
@@ -2281,6 +2291,80 @@ func TestEndpoint_DeleteObject_MinimumRetentionCharges(t *testing.T) {
 			// verify that no charge was created for versioned delete
 			require.Len(t, charges, 0, "expected no deletion remainder charge for versioned object delete")
 		})
+
+		for _, tc := range []struct {
+			name      string
+			suspended bool
+		}{
+			{"bulk delete in a versioned bucket", false},
+			{"bulk delete in a suspended bucket", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Cleanup(func() {
+					_, _ = sat.DB.Testing().RawDB().ExecContext(ctx, `DELETE FROM retention_remainder_charges WHERE TRUE`)
+				})
+
+				bucket := testrand.BucketName()
+				require.NoError(t, planet.Uplinks[0].TestingCreateBucket(ctx, sat, bucket))
+				header := &pb.RequestHeader{ApiKey: project.RawAPIKey.SerializeRaw()}
+				setVersioning := func(enabled bool) {
+					t.Helper()
+					_, err := sat.Metainfo.Endpoint.SetBucketVersioning(ctx, &pb.SetBucketVersioningRequest{
+						Header: header, Name: []byte(bucket), Versioning: enabled,
+					})
+					require.NoError(t, err)
+				}
+
+				stream := randObjectStream(projectID, bucket)
+				stream.Version = 1
+				null := metabasetest.CreateObject(ctx, t, sat.Metabase.DB, stream, 1)
+				setVersioning(true)
+				stream.Version++
+				stream.StreamID = testrand.UUID()
+				version := metabasetest.CreateObjectVersioned(ctx, t, sat.Metabase.DB, stream, 2)
+
+				// With versioning suspended, the marker also removes the null
+				// version. Both items report it but only one charge is due.
+				nullID, versionID := null.StreamVersionID().Bytes(), version.StreamVersionID().Bytes()
+				wantRemoved := [][]byte{nullID, versionID}
+				wantMarker := pb.Object_DELETE_MARKER_VERSIONED
+				if tc.suspended {
+					setVersioning(false)
+					wantMarker = pb.Object_DELETE_MARKER_UNVERSIONED
+					wantRemoved = append(wantRemoved, nullID)
+				}
+				key := []byte(stream.ObjectKey)
+				resp, err := sat.Metainfo.Endpoint.DeleteObjects(ctx, &pb.DeleteObjectsRequest{
+					Header: header, Bucket: []byte(bucket),
+					Items: []*pb.DeleteObjectsRequestItem{
+						{EncryptedObjectKey: key},
+						{EncryptedObjectKey: key, ObjectVersion: nullID},
+						{EncryptedObjectKey: key, ObjectVersion: versionID},
+					},
+				})
+				require.NoError(t, err)
+				require.Len(t, resp.Items, 3)
+				var removed [][]byte
+				var markers []pb.Object_Status
+				for _, item := range resp.Items {
+					require.Equal(t, pb.DeleteObjectsResponseItem_OK, item.Status)
+					if item.Removed != nil {
+						removed = append(removed, item.Removed.ObjectVersion)
+					}
+					if item.Marker != nil {
+						markers = append(markers, item.Marker.Status)
+					}
+				}
+				require.ElementsMatch(t, wantRemoved, removed)
+				require.Equal(t, []pb.Object_Status{wantMarker}, markers)
+
+				charges, _, err := sat.DB.RetentionRemainderCharges().GetUnbilledCharges(ctx, options)
+				require.NoError(t, err)
+				require.Len(t, charges, 1)
+				require.Equal(t, bucket, charges[0].BucketName)
+				require.InDelta(t, float64(720*(null.TotalEncryptedSize+version.TotalEncryptedSize)), charges[0].RemainderByteHours, 10)
+			})
+		}
 	})
 }
 
