@@ -14,6 +14,8 @@ import (
 	"storj.io/common/testrand"
 	"storj.io/storj/satellite/metabase"
 	"storj.io/storj/satellite/metabase/metabasetest"
+	"storj.io/storj/shared/dbutil"
+	"storj.io/storj/shared/tagsql"
 )
 
 func TestBeginMoveObject(t *testing.T) {
@@ -1597,5 +1599,150 @@ func TestGetSegmentPositionsAndKeys(t *testing.T) {
 			require.NoError(t, err)
 			require.Empty(t, other)
 		})
+	})
+}
+
+func TestFinishMoveObjectConcurrentLock(t *testing.T) {
+	metabasetest.Run(t, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
+		if db.Implementation() != dbutil.Postgres {
+			t.Skip("uses pg_blocking_pids to wait for the move")
+		}
+		future := time.Now().Add(time.Hour)
+		for _, tc := range []struct {
+			name  string
+			mode  int
+			until *time.Time
+		}{
+			{name: "legal hold", mode: 4},
+			{name: "compliance", mode: 1, until: &future},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+				obj := metabasetest.CreateObjectVersioned(ctx, t, db, metabasetest.RandObjectStream(), 0)
+				raw := db.ChooseAdapter(obj.ProjectID).(interface{ UnderlyingDB() tagsql.DB }).UnderlyingDB()
+				tx, err := raw.BeginTx(ctx, nil)
+				require.NoError(t, err)
+				defer func() { _ = tx.Rollback() }()
+
+				// Leave protection uncommitted until the move has taken its statement snapshot.
+				var pid int
+				require.NoError(t, tx.QueryRowContext(ctx, `
+					UPDATE objects SET retention_mode = $2, retain_until = $3
+					WHERE stream_id = $1 RETURNING pg_backend_pid()`, obj.StreamID, tc.mode, tc.until).Scan(&pid))
+				done := make(chan error, 1)
+				go func() {
+					done <- db.FinishMoveObject(ctx, metabase.FinishMoveObject{
+						ObjectStream: obj.ObjectStream, NewBucket: "newbucket", NewEncryptedObjectKey: "newkey", NewVersioned: true,
+					})
+				}()
+				require.Eventually(t, func() bool {
+					var blocked bool
+					err := raw.QueryRowContext(ctx, `SELECT EXISTS (SELECT FROM pg_stat_activity WHERE $1::INT4 = ANY(pg_blocking_pids(pid)))`, pid).Scan(&blocked)
+					return err == nil && blocked
+				}, 5*time.Second, 5*time.Millisecond)
+				require.NoError(t, tx.Commit())
+				require.True(t, metabase.ErrObjectLock.Has(<-done))
+
+				objects, err := db.TestingAllObjects(ctx)
+				require.NoError(t, err)
+				require.Len(t, objects, 1)
+				require.Equal(t, obj.ObjectStream, objects[0].ObjectStream)
+				if tc.until == nil {
+					require.True(t, objects[0].LegalHold)
+				} else {
+					require.Equal(t, storj.ComplianceMode, objects[0].Retention.Mode)
+					require.WithinDuration(t, *tc.until, objects[0].Retention.RetainUntil, time.Microsecond)
+				}
+			})
+		}
+	})
+}
+
+func TestFinishMoveObjectSegmentPositions(t *testing.T) {
+	metabasetest.Run(t, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
+		obj := metabasetest.CreateObjectVersioned(ctx, t, db, metabasetest.RandObjectStream(), 2)
+		before, err := db.TestingGetState(ctx)
+		require.NoError(t, err)
+		opts := metabase.FinishMoveObject{
+			ObjectStream:          obj.ObjectStream,
+			NewBucket:             "newbucket",
+			NewEncryptedObjectKey: "newkey",
+			NewVersioned:          true,
+			NewSegmentKeys: []metabase.EncryptedKeyAndNonce{
+				metabasetest.RandEncryptedKeyAndNonce(0),
+				metabasetest.RandEncryptedKeyAndNonce(0),
+			},
+		}
+		require.True(t, metabase.ErrInvalidRequest.Has(db.FinishMoveObject(ctx, opts)))
+		after, err := db.TestingGetState(ctx)
+		require.NoError(t, err)
+		require.Equal(t, before, after)
+
+		// Moving a key without changing the wrapped key still matches the segment.
+		for i, seg := range before.Segments {
+			opts.NewSegmentKeys[i] = metabase.EncryptedKeyAndNonce{
+				Position:          seg.Position,
+				EncryptedKeyNonce: seg.EncryptedKeyNonce,
+				EncryptedKey:      seg.EncryptedKey,
+			}
+		}
+		require.NoError(t, db.FinishMoveObject(ctx, opts))
+	})
+}
+
+func TestFinishMoveObjectSegmentKeyBatches(t *testing.T) {
+	metabasetest.Run(t, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
+		// Put one key in the second TiDB batch.
+		const count = 5001
+		obj := metabasetest.RandObjectStream()
+		metabasetest.CreatePendingObject(ctx, t, db, obj, 0)
+		segments := make([]metabase.RawSegment, count)
+		keys := make([]metabase.EncryptedKeyAndNonce, count)
+		for i := range segments {
+			pos := metabase.SegmentPosition{Index: uint32(i)}
+			segments[i] = metabasetest.DefaultRawSegment(obj, pos)
+			segments[i].PlainOffset = int64(i) * int64(segments[i].PlainSize)
+			keys[i] = metabasetest.RandEncryptedKeyAndNonce(i)
+		}
+		require.NoError(t, db.TestingBatchInsertSegments(ctx, segments))
+		source, err := db.CommitObject(ctx, metabase.CommitObject{ObjectStream: obj, Versioned: true})
+		require.NoError(t, err)
+		move := metabase.FinishMoveObject{
+			ObjectStream:          source.ObjectStream,
+			NewBucket:             "newbucket",
+			NewEncryptedObjectKey: "newkey",
+			NewVersioned:          true,
+			NewSegmentKeys:        keys,
+		}
+
+		// A position from the first batch cannot appear again in the second.
+		keys[count-1].Position = keys[0].Position
+		require.True(t, metabase.ErrInvalidRequest.Has(db.FinishMoveObject(ctx, move)))
+
+		// A missing position in the final batch must roll back earlier key updates.
+		keys[count-1].Position.Index = count
+		require.ErrorContains(t, db.FinishMoveObject(ctx, move), "segment is missing")
+		before, err := db.BeginMoveObject(ctx, metabase.BeginMoveObject{ObjectLocation: obj.Location(), SegmentLimit: count})
+		require.NoError(t, err)
+		require.Len(t, before.EncryptedKeysNonces, count)
+		for i, key := range before.EncryptedKeysNonces {
+			require.Equal(t, segments[i].Position, key.Position)
+			require.Equal(t, segments[i].EncryptedKey, key.EncryptedKey)
+			require.Equal(t, segments[i].EncryptedKeyNonce, key.EncryptedKeyNonce)
+		}
+
+		// Include an unchanged key and send the rest out of order.
+		keys[count-1].Position.Index = count - 1
+		keys[1] = before.EncryptedKeysNonces[1]
+		keys[0], keys[count-1] = keys[count-1], keys[0]
+		require.NoError(t, db.FinishMoveObject(ctx, move))
+		after, err := db.BeginMoveObject(ctx, metabase.BeginMoveObject{ObjectLocation: move.NewLocation(), SegmentLimit: count})
+		require.NoError(t, err)
+		require.Equal(t, source.StreamID, after.StreamID)
+		keys[0], keys[count-1] = keys[count-1], keys[0]
+		require.Len(t, after.EncryptedKeysNonces, count)
+		for i, key := range after.EncryptedKeysNonces {
+			require.Equal(t, keys[i], key, "segment %d", i)
+		}
 	})
 }

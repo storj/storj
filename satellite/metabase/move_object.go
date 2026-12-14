@@ -348,7 +348,12 @@ func (db *DB) FinishMoveObject(ctx context.Context, opts FinishMoveObject) (err 
 			encryptedKeyNonces [][]byte
 		)
 
+		seen := make(map[SegmentPosition]struct{}, len(opts.NewSegmentKeys))
 		for _, u := range opts.NewSegmentKeys {
+			if _, ok := seen[u.Position]; ok {
+				return ErrInvalidRequest.New("duplicate segment position")
+			}
+			seen[u.Position] = struct{}{}
 			encryptedKeys = append(encryptedKeys, u.EncryptedKey)
 			encryptedKeyNonces = append(encryptedKeyNonces, u.EncryptedKeyNonce)
 			positions = append(positions, int64(u.Position.Encode()))
@@ -399,6 +404,13 @@ func (ptx *postgresTransactionAdapter) objectMove(ctx context.Context, opts Fini
 	err = dx.Do(ctx, ptx.tx, dx.Query{
 		Statement: `
 			WITH
+			-- Read protection after any concurrent retention or legal hold update.
+			old AS (
+				SELECT status, expires_at, retention_mode, retain_until
+				FROM objects
+				WHERE (project_id, bucket_name, object_key, version) = ($5, $6, $7, $8)
+				FOR UPDATE
+			),
 			new AS (
 				UPDATE objects SET
 					bucket_name = $1,
@@ -429,6 +441,7 @@ func (ptx *postgresTransactionAdapter) objectMove(ctx context.Context, opts Fini
 					retain_until = $11
 				WHERE
 					(project_id, bucket_name, object_key, version) = ($5, $6, $7, $8)
+					AND EXISTS (SELECT 1 FROM old)
 				RETURNING
 					segment_count,
 					(
@@ -437,11 +450,6 @@ func (ptx *postgresTransactionAdapter) objectMove(ctx context.Context, opts Fini
 						OR (checksum IS NOT NULL AND LENGTH(checksum) > 0)
 					) AS has_encrypted_userdata,
 					stream_id
-			),
-			old AS (
-				SELECT status, expires_at, retention_mode, retain_until
-				FROM objects
-				WHERE (project_id, bucket_name, object_key, version) = ($5, $6, $7, $8)
 			)
 				SELECT
 					old.status,
@@ -624,28 +632,16 @@ func (tx *tidbTransactionAdapter) objectMoveEncryption(ctx context.Context, opts
 		return 0, nil
 	}
 
-	// Batch the per-segment UPDATEs into a single multi-row INSERT ... ON
-	// DUPLICATE KEY UPDATE round trip, capped at tidbMaxSegmentBatch
-	// rows so we stay safely under MySQL's uint16 placeholder limit. The
-	// segment rows are guaranteed to exist (the caller verified
-	// segments_count above), so the INSERT branch never actually fires; the
-	// UPDATE branch only touches encrypted_key{,_nonce}. Other NOT-NULL
-	// columns (root_piece_id, encrypted_size, plain_offset, plain_size) are
-	// supplied with safe placeholder values purely so the prepared row would
-	// satisfy the schema constraints if it ever were inserted.
+	// Only update existing positions. clientFoundRows counts matched rows even
+	// when a key stays unchanged. Positions are unique across all batches.
 	for start, batch := range batched(positions, tidbMaxSegmentBatch) {
 		var sb strings.Builder
-		sb.WriteString(`INSERT INTO segments (
-			stream_id, position,
-			root_piece_id, encrypted_key_nonce, encrypted_key,
-			encrypted_size, plain_offset, plain_size
-		) VALUES `)
-		args := make([]any, 0, len(batch)*8)
-		for i, p := range batch {
+		args := make([]any, 0, len(batch)*3+1)
+		sb.WriteString(`UPDATE segments s JOIN (SELECT ? AS position, ? AS nonce, ? AS new_key`)
+		for i, position := range batch {
 			if i > 0 {
-				sb.WriteByte(',')
+				sb.WriteString(` UNION ALL SELECT ?, ?, ?`)
 			}
-			sb.WriteString("(?, ?, ?, ?, ?, 0, 0, 0)")
 			nonce := encryptedKeyNonces[start+i]
 			if nonce == nil {
 				nonce = []byte{}
@@ -654,14 +650,12 @@ func (tx *tidbTransactionAdapter) objectMoveEncryption(ctx context.Context, opts
 			if key == nil {
 				key = []byte{}
 			}
-			args = append(args, opts.StreamID, p, storj.PieceID{}, nonce, key)
+			args = append(args, position, nonce, key)
 		}
-		sb.WriteString(`
-			ON DUPLICATE KEY UPDATE
-				encrypted_key_nonce = VALUES(encrypted_key_nonce),
-				encrypted_key = VALUES(encrypted_key)
-		`)
-
+		sb.WriteString(`) u ON s.position = u.position
+			SET s.encrypted_key_nonce = u.nonce, s.encrypted_key = u.new_key
+			WHERE s.stream_id = ?`)
+		args = append(args, opts.StreamID)
 		res, err := tx.tx.ExecContext(ctx, sb.String(), args...)
 		if err != nil {
 			return 0, Error.Wrap(err)
@@ -672,13 +666,7 @@ func (tx *tidbTransactionAdapter) objectMoveEncryption(ctx context.Context, opts
 		}
 		numAffected += count
 	}
-
-	// MySQL's INSERT ... ON DUPLICATE KEY UPDATE counts an updated row as 2
-	// in RowsAffected() and a newly-inserted row as 1. Since all positions
-	// must already exist (segments_count was verified above) we expect
-	// 2*len(positions); we return the matched-row count so the caller's
-	// `affected != len(positions)` check stays meaningful.
-	return numAffected / 2, nil
+	return numAffected, nil
 }
 
 func (ptx *postgresTransactionAdapter) objectMoveEncryption(ctx context.Context, opts FinishMoveObject, positions []int64, encryptedKeys [][]byte, encryptedKeyNonces [][]byte) (numAffected int64, err error) {
