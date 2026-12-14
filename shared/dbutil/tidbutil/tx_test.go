@@ -178,6 +178,7 @@ func TestWithTx_CommitWithQueryScanError(t *testing.T) {
 		})
 	})
 	require.ErrorIs(t, err, sentinel)
+	require.True(t, tidbutil.IsAfterCommit(err))
 
 	var n int
 	require.NoError(t, testDB.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM t`).Scan(&n))
@@ -1038,5 +1039,241 @@ func TestWithTx_FnErrorKept(t *testing.T) {
 			require.NoError(t, testDB.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM t`).Scan(&n))
 			require.Equal(t, 1, n)
 		})
+	}
+}
+
+func TestWithTx_FirstDuplicateCanUpdate(t *testing.T) {
+	connstr, _, _ := strings.Cut(dbtest.PickTiDB(t), "!!master=")
+	ctx := testcontext.New(t)
+	defer ctx.Cleanup()
+	db, err := tidbutil.OpenUnique(ctx, connstr, "batchtx_duplicate")
+	require.NoError(t, err)
+	defer ctx.Check(db.Close)
+	_, err = db.ExecContext(ctx, "CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 0)")
+	require.NoError(t, err)
+
+	for i, method := range []string{"Exec", "Query", "QueryRow"} {
+		t.Run(method, func(t *testing.T) {
+			err := tidbutil.WithTx(ctx, db.DB, func(ctx context.Context, tx *tidbutil.Tx) error {
+				const insert = "INSERT INTO t VALUES (1, 0)"
+				var firstErr error
+				switch method {
+				case "Exec":
+					_, firstErr = tx.ExecContext(ctx, insert)
+				case "Query":
+					_, firstErr = tx.QueryContext(ctx, insert)
+				case "QueryRow":
+					firstErr = tx.QueryRowContext(ctx, insert).Scan()
+				}
+				require.True(t, tidbutil.IsDuplicateEntry(firstErr), "got %v", firstErr)
+				_, err := tx.ExecContext(ctx, "UPDATE t SET n = ? WHERE id = 1", i+1)
+				return err
+			})
+			require.NoError(t, err)
+			var n int
+			require.NoError(t, db.QueryRowContext(ctx, "SELECT n FROM t WHERE id = 1").Scan(&n))
+			require.Equal(t, i+1, n)
+		})
+	}
+}
+
+func TestWithTx_FirstStatementServerError(t *testing.T) {
+	connstr, _, _ := strings.Cut(dbtest.PickTiDB(t), "!!master=")
+	ctx := testcontext.New(t)
+	defer ctx.Cleanup()
+	db, err := tidbutil.OpenUnique(ctx, connstr, "batchtx_first_error")
+	require.NoError(t, err)
+	defer ctx.Check(db.Close)
+	_, err = db.ExecContext(ctx, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)")
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		method, query string
+		code          uint16
+	}{
+		{"Exec", "INSERT INTO t VALUES (1, NULL)", 1048},
+		{"Query", "SELECT missing FROM t", 1054},
+		{"QueryRow", "SELECT * FROM missing_table", 1146},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			stop := errs.New("roll back fallback")
+			err := tidbutil.WithTx(ctx, db.DB, func(ctx context.Context, tx *tidbutil.Tx) error {
+				var firstErr error
+				switch tc.method {
+				case "Exec":
+					_, firstErr = tx.ExecContext(ctx, tc.query)
+				case "Query":
+					_, firstErr = tx.QueryContext(ctx, tc.query)
+				case "QueryRow":
+					firstErr = tx.QueryRowContext(ctx, tc.query).Scan()
+				}
+				var serverErr *mysql.MySQLError
+				require.ErrorAs(t, firstErr, &serverErr)
+				require.Equal(t, tc.code, serverErr.Number)
+				_, err := tx.ExecContext(ctx, "INSERT INTO t VALUES (1, 1)")
+				require.NoError(t, err)
+				return stop
+			})
+			require.ErrorIs(t, err, stop)
+			var n int
+			require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM t").Scan(&n))
+			require.Zero(t, n)
+		})
+	}
+
+	// TiDB can reject the entire batch during parsing, before BEGIN.
+	err = tidbutil.WithTx(ctx, db.DB, func(ctx context.Context, tx *tidbutil.Tx) error {
+		_, err := tx.ExecContext(ctx, "INVALID SQL")
+		require.True(t, tidbutil.IsInvalidSyntax(err))
+		_, err = tx.ExecContext(ctx, "INSERT INTO t VALUES (2, 1)")
+		require.True(t, tidbutil.IsInvalidSyntax(err))
+		return nil
+	})
+	require.True(t, tidbutil.IsInvalidSyntax(err))
+	var n int
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM t").Scan(&n))
+	require.Zero(t, n)
+}
+
+func TestWithTx_FailedBegin(t *testing.T) {
+	connstr, _, _ := strings.Cut(dbtest.PickTiDB(t), "!!master=")
+	ctx := testcontext.New(t)
+	defer ctx.Cleanup()
+	db, err := tidbutil.OpenUnique(ctx, connstr, "batchtx_failed_begin")
+	require.NoError(t, err)
+	defer ctx.Check(db.Close)
+	_, err = db.ExecContext(ctx, "CREATE TABLE t (id INT PRIMARY KEY)")
+	require.NoError(t, err)
+
+	for id, method := range []string{"Exec", "Query", "QueryRow"} {
+		t.Run(method, func(t *testing.T) {
+			err := tidbutil.WithTx(ctx, db.DB, func(ctx context.Context, tx *tidbutil.Tx) error {
+				canceled, cancel := context.WithCancel(ctx)
+				cancel()
+				var firstErr error
+				switch method {
+				case "Exec":
+					_, firstErr = tx.ExecContext(canceled, "SELECT 1")
+				case "Query":
+					_, firstErr = tx.QueryContext(canceled, "SELECT 1")
+				case "QueryRow":
+					var n int
+					firstErr = tx.QueryRowContext(canceled, "SELECT 1").Scan(&n)
+				}
+				require.ErrorIs(t, firstErr, context.Canceled)
+				// Continuing with a live context must not write outside a transaction.
+				_, err := tx.ExecContext(ctx, "INSERT INTO t VALUES (?)", id)
+				require.ErrorIs(t, err, context.Canceled)
+				return nil
+			})
+			require.ErrorIs(t, err, context.Canceled)
+			var n int
+			require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM t WHERE id = ?", id).Scan(&n))
+			require.Zero(t, n)
+		})
+	}
+}
+
+func TestWithTx_CommitWithQueryWriteConflict(t *testing.T) {
+	connstr, _, _ := strings.Cut(dbtest.PickTiDB(t), "!!master=")
+	ctx := testcontext.New(t)
+	defer ctx.Cleanup()
+	db, err := tidbutil.OpenUnique(ctx, connstr, "batchtx_write_conflict")
+	require.NoError(t, err)
+	defer ctx.Check(db.Close)
+	_, err = db.ExecContext(ctx, "CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 0)")
+	require.NoError(t, err)
+
+	// A second connection changes the row between an optimistic write and COMMIT.
+	other, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer ctx.Check(other.Close)
+	_, err = db.ExecContext(ctx, "SET SESSION tidb_txn_mode = 'optimistic'")
+	require.NoError(t, err)
+
+	attempts := 0
+	err = tidbutil.WithTxOptions(ctx, db.DB, tidbutil.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx *tidbutil.Tx) error {
+		attempts++ //check-retry:ignore counting attempts across retries is the point of this test
+		_, err := tx.ExecContext(ctx, "UPDATE t SET n = n + 1 WHERE id = 1")
+		require.NoError(t, err)
+		if attempts == 1 {
+			_, err := other.ExecContext(ctx, "UPDATE t SET n = 10 WHERE id = 1")
+			require.NoError(t, err)
+		}
+		return tx.CommitWithQuery(ctx, "SELECT n FROM t", nil, nil)
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, attempts)
+	var n int
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT n FROM t WHERE id = 1").Scan(&n))
+	require.Equal(t, 11, n)
+}
+
+func TestWithTx_CommitWithQueryLockWait(t *testing.T) {
+	connstr, _, _ := strings.Cut(dbtest.PickTiDB(t), "!!master=")
+	ctx := testcontext.New(t)
+	defer ctx.Cleanup()
+	db, err := tidbutil.OpenUnique(ctx, connstr, "batchtx_lock_wait")
+	require.NoError(t, err)
+	defer ctx.Check(db.Close)
+	_, err = db.ExecContext(ctx, "CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 0)")
+	require.NoError(t, err)
+
+	holder, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = holder.Rollback() }()
+	_, err = holder.ExecContext(ctx, "UPDATE t SET n = 1 WHERE id = 1")
+	require.NoError(t, err)
+
+	attempts := 0
+	err = tidbutil.WithTx(ctx, db.DB, func(ctx context.Context, tx *tidbutil.Tx) error {
+		attempts++ //check-retry:ignore counting attempts across retries is the point of this test
+		if attempts == 1 {
+			defer func() { require.NoError(t, holder.Rollback()) }()
+			_, err := tx.ExecContext(ctx, "SET SESSION innodb_lock_wait_timeout = 1")
+			require.NoError(t, err)
+		}
+		tx.EnqueueExec("INSERT INTO t VALUES (2, 0)")
+		// The driver returns the first SELECT before the UPDATE times out.
+		return tx.CommitWithQuery(ctx, "SELECT 1; UPDATE t SET n = n + 1 WHERE id = 1", nil, nil)
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, attempts)
+	var n int
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT n FROM t WHERE id = 1").Scan(&n))
+	require.Equal(t, 1, n)
+}
+
+func TestWithTx_CommitWithQueryLateError(t *testing.T) {
+	connstr, _, _ := strings.Cut(dbtest.PickTiDB(t), "!!master=")
+	ctx := testcontext.New(t)
+	defer ctx.Cleanup()
+	db, err := tidbutil.OpenUnique(ctx, connstr, "batchtx_late_error")
+	require.NoError(t, err)
+	defer ctx.Check(db.Close)
+	// The next query will reuse the transaction's connection unless it was discarded.
+	db.SetMaxOpenConns(1)
+	_, err = db.ExecContext(ctx, "CREATE TABLE t (id INT PRIMARY KEY)")
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		query string
+		code  uint16
+	}{
+		{"SELECT 1; SELECT missing FROM t", 1054},
+		{"SELECT 1; INSERT INTO t VALUES (1)", 1062},
+	} {
+		err = tidbutil.WithTx(ctx, db.DB, func(ctx context.Context, tx *tidbutil.Tx) error {
+			tx.EnqueueExec("INSERT INTO t VALUES (1)")
+			return tx.CommitWithQuery(ctx, tc.query, nil, nil)
+		})
+		var mysqlErr *mysql.MySQLError
+		require.ErrorAs(t, err, &mysqlErr)
+		require.Equal(t, tc.code, mysqlErr.Number)
+		require.False(t, tidbutil.IsAfterCommit(err), "server rejected a statement before COMMIT: %v", err)
+
+		var n int
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM t").Scan(&n))
+		require.Zero(t, n)
 	}
 }

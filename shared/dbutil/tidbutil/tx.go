@@ -33,16 +33,12 @@ const batchGuardVar = "@btx_guard"
 const batchGuardDO = "DO (SELECT 1 FROM (SELECT 1) a WHERE " + batchGuardVar + " IS NOT NULL" +
 	" UNION ALL SELECT 2 FROM (SELECT 1) b WHERE " + batchGuardVar + " IS NOT NULL)"
 
-// errAfterCommit marks an error that arose after the transaction's COMMIT had
-// been irrevocably dispatched — specifically from the scanAfterCommit callback of
-// CommitWithQuery. WithTx must never retry fn for such an error: the commit
-// cannot be undone, so re-running fn would double-apply its writes.
+// errAfterCommit guards against replaying a possibly durable commit.
 var errAfterCommit = errs.Class("tidbutil.Tx after commit")
 
-// IsAfterCommit reports whether err arose after the transaction's COMMIT had
-// been irrevocably dispatched. Callers wrapping WithTx in their own retry loop
-// must not re-run the transaction for such errors: the commit cannot be
-// undone, so re-running would double-apply its writes.
+// IsAfterCommit reports whether COMMIT succeeded or its outcome is uncertain
+// after dispatch. Callers must not replay such transactions. A server rejection
+// that proves the batch stopped before COMMIT does not carry this marker.
 func IsAfterCommit(err error) bool { return errAfterCommit.Has(err) }
 
 // TxOptions configures a Tx.
@@ -67,6 +63,10 @@ type TxOptions struct {
 //   - can fold COMMIT into a final query or exec via CommitWithQuery /
 //     CommitWithExec, so the last operation does not cost an extra round trip.
 //
+// A caller may handle a first-statement server error when BEGIN succeeded
+// and no queued writes were lost. An unconfirmed BEGIN or a conflict on
+// that statement fails the attempt even if the caller ignores the error.
+//
 // A Tx runs on one pinned connection and owns its own COMMIT/ROLLBACK; it
 // must be used only within WithTx, which manages that connection and the
 // retry loop. It is not safe for concurrent use.
@@ -75,11 +75,14 @@ type Tx struct {
 	prelude   string
 	started   bool
 	committed bool
-	pending   []batchStatement
+	// A dispatched COMMIT rules out retry, but a failure while draining the results
+	// can leave the transaction open on this connection.
+	discardConn bool
+	pending     []batchStatement
 	// sentEarly is whether a statement sent queued writes before the commit.
 	sentEarly bool
-	// err is the error of a statement that carried queued writes, which fails the transaction
-	// whatever fn returns, since TiDB keeps it open without them.
+	// err records a failed BEGIN, a missing queued write or a rejected final
+	// batch. These failures require rollback even if the caller ignores them.
 	err error
 }
 
@@ -112,14 +115,30 @@ func (tx *Tx) prefix() string {
 	return tx.prelude
 }
 
+// canContinueAfterBeginError checks whether a rejected first statement left
+// BEGIN in effect. TiDB can reject the entire batch during parsing, before
+// executing BEGIN. Only probe a responsive server, never a transport error.
+func (tx *Tx) canContinueAfterBeginError(ctx context.Context, err error) bool {
+	if IsDuplicateEntry(err) {
+		// A duplicate key already proves the server got past BEGIN.
+		return true
+	}
+	if errorCodeFrom(err) == "" || isTransactionConflict(err) {
+		return false
+	}
+	// The pinned session reports zero when there is no active transaction.
+	var startTS uint64
+	return tx.conn.QueryRowContext(ctx, "SELECT @@tidb_current_ts").Scan(&startTS) == nil && startTS != 0
+}
+
 // send passes query to run, preceded by the isolation+BEGIN prelude on the first statement and by
 // the writes queued since the last statement, with their affected-row guard. writeIndexes are the
-// positions of the writes' results (see buildFinal). If run fails while carrying queued writes, the
-// transaction fails, since TiDB keeps it open without them.
+// positions of the writes' results (see buildFinal). Missing queued writes always fail the transaction.
 func (tx *Tx) send(ctx context.Context, query string, args []any, run func(query string, args []any) error) (writeIndexes []int, err error) {
 	if tx.err != nil {
 		return nil, tx.err
 	}
+	begins := !tx.started
 	carried := len(tx.pending) > 0
 	if carried {
 		tx.sentEarly = true
@@ -127,7 +146,7 @@ func (tx *Tx) send(ctx context.Context, query string, args []any, run func(query
 	head, headArgs, checks, writeIndexes := tx.buildFinal()
 	if err := run(head+query, append(headArgs, args...)); err != nil {
 		err = tx.finalizeErr(ctx, checks, err)
-		if carried {
+		if carried || (begins && !tx.canContinueAfterBeginError(ctx, err)) {
 			tx.err = err
 		}
 		return nil, err
@@ -172,7 +191,13 @@ func (tx *Tx) QueryRowContext(ctx context.Context, query string, args ...any) *s
 		cancel()
 		return tx.conn.QueryRowContext(canceled, query, args...)
 	}
-	return tx.conn.QueryRowContext(ctx, tx.prefix()+query, args...)
+	begins := !tx.started
+	row := tx.conn.QueryRowContext(ctx, tx.prefix()+query, args...)
+	// Err exposes dispatch failures before Scan, without treating an empty result as a failure.
+	if err := row.Err(); begins && err != nil && !tx.canContinueAfterBeginError(ctx, err) {
+		tx.err = err
+	}
+	return row
 }
 
 // EnqueueExec buffers a write, which is sent with the next statement of the
@@ -507,12 +532,10 @@ func (tx *Tx) CommitWithExec(ctx context.Context, statement string, args ...any)
 // COMMIT error surfaces synchronously too. scanAfterCommit may be nil to run query
 // purely for effect.
 //
-// As the name says, scanAfterCommit runs against an already-committed
-// transaction: once query has been dispatched the COMMIT is queued in the same
-// stream and cannot be undone. An error it returns therefore does not roll the
-// transaction back; it is wrapped as errAfterCommit so WithTx returns it as-is
-// without retrying fn, since the commit is already durable and re-running fn
-// would double-apply its writes.
+// An error from scanAfterCommit cannot undo a dispatched COMMIT. If the
+// server reports a conflict or rejects a statement before COMMIT, WithTx
+// rolls back and may retry the whole transaction. An uncertain outcome
+// instead discards the connection and prevents retries.
 func (tx *Tx) CommitWithQuery(ctx context.Context, query string, args []any, scanAfterCommit func(rows tagsql.Rows) error) (err error) {
 	defer mon.Task()(&ctx)(&err)
 
@@ -528,24 +551,36 @@ func (tx *Tx) CommitWithQuery(ctx context.Context, query string, args []any, sca
 		// The transaction is still open and WithTx rolls it back.
 		return err
 	}
-	// The query ran and COMMIT is queued behind it in the same stream: it runs as
-	// the rows are drained below and cannot be rolled back, so mark the
-	// transaction finalized regardless of what scanAfterCommit does.
+	// Assume COMMIT may be durable until the server proves otherwise.
 	tx.committed = true
-	defer func() { err = errs.Combine(err, errs.Wrap(rows.Close())) }()
+	defer func() {
+		drainErr := errs.Combine(rows.Err(), rows.Close())
+		if drainErr != nil {
+			err = errs.Combine(err, errs.Wrap(drainErr))
+			// Only a server rejection proves that the batch stopped before
+			// COMMIT or that COMMIT failed. Never trust a scan callback error.
+			if isTransactionConflict(drainErr) || IsConstraintViolation(drainErr) || strings.HasPrefix(errorCodeFrom(drainErr), "42") {
+				tx.committed = false
+				tx.err = err
+				return
+			}
+			tx.discardConn = true
+		}
+		if err != nil {
+			err = errAfterCommit.Wrap(err)
+		}
+	}()
 
 	if scanAfterCommit != nil {
 		if err := scanAfterCommit(rows); err != nil {
-			// The commit is already irrevocable; tag the error so WithTx
-			// returns it without retrying fn against the committed writes.
-			return errAfterCommit.Wrap(err)
+			return err
 		}
 	}
 	// Advance past the query's result set so the trailing COMMIT executes and any
 	// COMMIT error surfaces here instead of being swallowed by Close.
 	for rows.NextResultSet() {
 	}
-	return errs.Wrap(rows.Err())
+	return nil
 }
 
 // ScanFirstRow builds a scanAfterCommit callback for CommitWithQuery that scans
@@ -557,7 +592,7 @@ func (tx *Tx) CommitWithQuery(ctx context.Context, query string, args []any, sca
 // It deliberately neither drains the trailing result sets nor closes rows
 // (unlike dx.ScanFirstRow, which does both): CommitWithQuery owns that
 // lifecycle and runs the folded COMMIT once the callback returns, so the
-// COMMIT's error surfaces through CommitWithQuery's own (retryable) path rather
+// COMMIT's error surfaces through CommitWithQuery's own drain path rather
 // than being captured here as a post-commit error.
 //
 // Usage:
@@ -605,11 +640,14 @@ func WithTx(ctx context.Context, db tagsql.DB, fn func(ctx context.Context, tx *
 
 // WithTxOptions runs fn inside a TiDB Tx configured by opts. If fn
 // returns nil the enqueued writes and COMMIT are dispatched (see Tx for how
-// many round trips that takes); if fn returns an error, or the commit fails, the
-// transaction is rolled back.
+// many round trips that takes). A failure before COMMIT rolls back the transaction.
+// Errors after explicit commit or with uncertain commit status are identified by
+// IsAfterCommit and are never retried.
 //
-// On retryable errors (TiDB write conflicts, InnoDB deadlocks, …) the whole fn
-// is retried up to 10 times within a 5-minute budget — matching txutil.WithTx.
+// On write conflicts, deadlocks and lock wait timeouts, including those
+// reported while draining CommitWithQuery, the whole fn is retried up to
+// 10 times within a 5-minute budget. A scan callback error alone never
+// triggers a retry after dispatch.
 // Each attempt acquires a fresh connection from the pool. fn must be idempotent
 // across retries: any side effects outside the transaction may run more than once.
 func WithTxOptions(ctx context.Context, db tagsql.DB, opts TxOptions, fn func(ctx context.Context, tx *Tx) error) (err error) {
@@ -628,7 +666,9 @@ func WithTxOptions(ctx context.Context, db tagsql.DB, opts TxOptions, fn func(ct
 
 	// An error tagged errAfterCommit must not retry even if it looks retryable:
 	// COMMIT has already been dispatched (see errAfterCommit for why).
-	shouldRetry := func(err error) bool { return !errAfterCommit.Has(err) && retrydb.ShouldRetry(err) }
+	shouldRetry := func(err error) bool {
+		return !errAfterCommit.Has(err) && (retrydb.ShouldRetry(err) || isTransactionConflict(err))
+	}
 	retries, err := txutil.Retry(shouldRetry, func() error {
 		return runTxOnce(ctx, db, prelude, fn)
 	})
@@ -675,7 +715,7 @@ func isolationLevelName(level sql.IsolationLevel) (string, error) {
 // inspected by WithTx to decide whether to retry.
 func runTxOnce(ctx context.Context, db tagsql.DB, prelude string, fn func(ctx context.Context, tx *Tx) error) (err error) {
 	var tx *Tx
-	// Once a Commit* method has finalized the transaction, the commit is durable
+	// Once a Commit* method has finalized the transaction, the commit may be durable
 	// and no later error may be reported as retryable, or WithTx would re-run fn
 	// against the committed writes. This guard catches every post-commit error
 	// source — fn's own work after a Commit* call, and the connection cleanup
@@ -697,10 +737,10 @@ func runTxOnce(ctx context.Context, db tagsql.DB, prelude string, fn func(ctx co
 		}
 	}()
 
-	// Drop the connection if rollback failed, since it's still in the transaction.
+	// Drop the connection if rollback failed or a final batch may have stopped before COMMIT.
 	drop := false
 	defer func() {
-		if drop {
+		if drop || (tx != nil && tx.discardConn) {
 			_ = conn.Raw(ctx, func(any) error { return driver.ErrBadConn })
 		}
 	}()
@@ -730,7 +770,7 @@ func runTxOnce(ctx context.Context, db tagsql.DB, prelude string, fn func(ctx co
 
 	fnErr := fn(ctx, tx)
 	if tx.err != nil && !errors.Is(fnErr, tx.err) {
-		// Report the failed writes, unless fn returned their error, since fn's error follows from
+		// Report the batch failure unless fn returned its error, since fn's error follows from
 		// them, such as a canceled query that callers would otherwise see as canceled.
 		fnErr = tx.err
 	}

@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/go-sql-driver/mysql"
+
+	"storj.io/storj/shared/dbutil/retrydb"
 )
 
 const myErrorClassConstraintViolation = "23"
@@ -15,9 +17,10 @@ const myErrorClassConstraintViolation = "23"
 // MySQL server error numbers. See
 // https://dev.mysql.com/doc/mysql-errors/8.0/en/server-error-reference.html.
 const (
-	myErrBadNullError = 1048 // ER_BAD_NULL_ERROR: column cannot be NULL.
-	myErrDupEntry     = 1062 // ER_DUP_ENTRY: duplicate key value.
-	myErrSubquery1Row = 1242 // ER_SUBQUERY_NO_1_ROW: subquery returns more than 1 row.
+	myErrBadNullError    = 1048 // ER_BAD_NULL_ERROR: column cannot be NULL.
+	myErrDupEntry        = 1062 // ER_DUP_ENTRY: duplicate key value.
+	myErrLockWaitTimeout = 1205 // ER_LOCK_WAIT_TIMEOUT: lock acquisition timed out.
+	myErrSubquery1Row    = 1242 // ER_SUBQUERY_NO_1_ROW: subquery returns more than 1 row.
 )
 
 // errorCodeFrom returns the SQLSTATE error code from the given error, if any.
@@ -66,4 +69,14 @@ func IsNotNullViolation(err error) bool {
 func IsInvalidSyntax(err error) bool {
 	code := errorCodeFrom(err)
 	return code == "42000" || code == "42601"
+}
+
+// isTransactionConflict accepts only server responses that rule out a
+// successful commit. A transport failure during the drain cannot do that.
+func isTransactionConflict(err error) bool {
+	var myerr *mysql.MySQLError
+	if !errors.As(err, &myerr) {
+		return false
+	}
+	return retrydb.ShouldRetry(myerr) || myerr.Number == myErrLockWaitTimeout
 }
