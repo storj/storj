@@ -22,6 +22,52 @@ import (
 	"storj.io/storj/shared/tagsql"
 )
 
+func TestColdAliasReadsWithOneConnection(t *testing.T) {
+	metabasetest.Run(t, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
+		obj := metabasetest.RandObjectStream()
+		metabasetest.CreateObject(ctx, t, db, obj, 3)
+		adapter := db.ChooseAdapter(obj.ProjectID)
+		pool := adapter.(interface{ UnderlyingDB() tagsql.DB }).UnderlyingDB()
+		defer pool.SetMaxOpenConns(pool.Stats().MaxOpenConnections)
+		pool.SetMaxOpenConns(1)
+		expected := metabase.Pieces{{Number: 0, StorageNode: storj.NodeID{2}}}
+
+		t.Run("list", func(t *testing.T) {
+			bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			cache := metabase.NewNodeAliasCache(db, false)
+			page, err := adapter.ListSegments(bounded, metabase.ListSegments{
+				ProjectID: obj.ProjectID,
+				StreamID:  obj.StreamID,
+				Limit:     2,
+			}, cache)
+			require.NoError(t, err)
+			require.Len(t, page.Segments, 2)
+			require.True(t, page.More)
+			for _, segment := range page.Segments {
+				require.Equal(t, expected, segment.Pieces)
+			}
+		})
+
+		t.Run("loop", func(t *testing.T) {
+			bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			cache := metabase.NewNodeAliasCache(db, false)
+			var indices []uint32
+			err := adapter.IterateLoopSegments(bounded, cache, metabase.IterateLoopSegments{BatchSize: 2}, func(ctx context.Context, it metabase.LoopSegmentsIterator) error {
+				var item metabase.LoopSegmentEntry
+				for it.Next(ctx, &item) {
+					require.Equal(t, expected, item.Pieces)
+					indices = append(indices, item.Position.Index)
+				}
+				return nil
+			})
+			require.NoError(t, err)
+			require.Equal(t, []uint32{0, 1, 2}, indices)
+		})
+	})
+}
+
 // loopSnapshotTime waits for the test data to be visible in a historical
 // read. Under concurrent schema changes TiDB can lose access to the
 // temporary database at older timestamps. Use a recent, verified timestamp

@@ -190,8 +190,7 @@ func tagsqlIterateLoopSegments(ctx context.Context, db tagsqlAdapter, aliasCache
 		asOfSystemInterval: opts.AsOfSystemInterval,
 		readTimestamp:      opts.ReadTimestamp,
 		batchSize:          opts.BatchSize,
-		batchPieces:        make([]Pieces, opts.BatchSize),
-		batchAliasPieces:   make([]AliasPieces, opts.BatchSize),
+		batch:              make([]LoopSegmentEntry, 0, opts.BatchSize),
 
 		curIndex: 0,
 		cursor: loopSegmentIteratorCursor{
@@ -208,19 +207,11 @@ func tagsqlIterateLoopSegments(ctx context.Context, db tagsqlAdapter, aliasCache
 		it.cursor.EndStreamID = uuid.Max()
 	}
 
-	it.curRows, err = it.doNextQuery(ctx)
-	if err != nil {
+	if err := it.readPage(ctx); err != nil {
 		return err
 	}
-
-	defer func() {
-		if rowsErr := it.curRows.Err(); rowsErr != nil {
-			err = errs.Combine(err, rowsErr)
-		}
-		err = errs.Combine(err, it.failErr, it.curRows.Close())
-	}()
-
-	return fn(ctx, it)
+	err = fn(ctx, it)
+	return errs.Combine(err, it.failErr)
 }
 
 type loopSegmentIteratorCursor struct {
@@ -235,68 +226,57 @@ type tagsqlLoopSegmentIterator struct {
 	aliasCache *NodeAliasCache
 
 	batchSize int
-	// batchPieces and batchAliasPieces are reused between result pages to reduce
-	// memory consumption. They are indexed by the position within the page so that
-	// every entry of a batch keeps its own storage: consumers are handed the whole
-	// batch at once, so sharing one buffer would leave every entry pointing at the
-	// last scanned row.
-	//
-	// Reuse between pages is only safe while a consumer's batch never spans two
-	// pages. Verify rejects a BatchSize above the limit rather than clamping it,
-	// so a consumer grouping by the size it requested pages in lockstep with us.
-	batchPieces      []Pieces
-	batchAliasPieces []AliasPieces
+
+	// Keep each row's piece buffers until the entire page is consumed.
+	// Callers can retain a full batch, and reuse begins on the next page.
+	batch []LoopSegmentEntry
 
 	asOfSystemInterval time.Duration
 	readTimestamp      time.Time
 
 	curIndex int
-	curRows  tagsql.Rows
 	cursor   loopSegmentIteratorCursor
 
 	// failErr is set when either scan or next query fails during iteration.
 	failErr error
 }
 
-// Next returns true if there was another item and copy it in item.
+// Next copies the next segment into item if one is available.
 func (it *tagsqlLoopSegmentIterator) Next(ctx context.Context, item *LoopSegmentEntry) bool {
 	if err := ctx.Err(); err != nil {
 		it.failErr = errs.Combine(it.failErr, err)
 		return false
 	}
-	next := it.curRows.Next()
-	if !next {
-		if it.curIndex < it.batchSize {
-			return false
-		}
-
-		if it.curRows.Err() != nil {
-			return false
-		}
-
-		rows, err := it.doNextQuery(ctx)
-		if err != nil {
-			it.failErr = errs.Combine(it.failErr, err)
-			return false
-		}
-
-		if failErr := it.curRows.Close(); failErr != nil {
-			it.failErr = errs.Combine(it.failErr, failErr, rows.Close())
-			return false
-		}
-
-		it.curRows = rows
-		it.curIndex = 0
-		if !it.curRows.Next() {
-			return false
-		}
-	}
-
-	err := it.scanItem(ctx, item)
-	if err != nil {
-		it.failErr = errs.Combine(it.failErr, err)
+	if it.failErr != nil {
 		return false
 	}
+	if it.curIndex == len(it.batch) {
+		if len(it.batch) < it.batchSize {
+			return false
+		}
+		if err := it.readPage(ctx); err != nil {
+			it.failErr = err
+			return false
+		}
+		if len(it.batch) == 0 {
+			return false
+		}
+	}
+
+	entry := &it.batch[it.curIndex]
+	if cap(entry.Pieces) < len(entry.AliasPieces) {
+		entry.Pieces = make(Pieces, len(entry.AliasPieces))
+	} else {
+		entry.Pieces = entry.Pieces[:len(entry.AliasPieces)]
+	}
+	pieces, err := it.aliasCache.convertAliasesToPieces(ctx, entry.AliasPieces, entry.Pieces)
+	if err != nil {
+		it.failErr = Error.New("failed to convert aliases to pieces: %w", err)
+		return false
+	}
+	*item = *entry
+	item.Pieces = pieces
+	item.Source = it.db.Name()
 
 	it.curIndex++
 	it.cursor.StartStreamID = item.StreamID
@@ -338,40 +318,29 @@ func (it *tagsqlLoopSegmentIterator) doNextQuery(ctx context.Context) (_ tagsql.
 	)
 }
 
-// scanItem scans doNextQuery results into LoopSegmentEntry.
-func (it *tagsqlLoopSegmentIterator) scanItem(ctx context.Context, item *LoopSegmentEntry) error {
-	// AliasPieces.SetBytes reuses the backing array when it has capacity, so scan into
-	// this position's own buffer rather than whatever the previous row left behind.
-	item.AliasPieces = it.batchAliasPieces[it.curIndex]
-
-	err := it.curRows.Scan(
-		&item.StreamID, &item.Position,
-		&item.CreatedAt, &item.ExpiresAt, &item.RepairedAt,
-		&item.RootPieceID,
-		&item.EncryptedSize,
-		&item.PlainOffset, &item.PlainSize,
-		&item.Redundancy,
-		&item.AliasPieces,
-		&item.Placement,
-	)
-	if err != nil {
-		return Error.New("failed to scan segments: %w", err)
-	}
-	// keep the grown buffer so the next page over this position can reuse it
-	it.batchAliasPieces[it.curIndex] = item.AliasPieces
-
-	// allocate new Pieces only if existing have not enough capacity
-	if cap(it.batchPieces[it.curIndex]) < len(item.AliasPieces) {
-		it.batchPieces[it.curIndex] = make(Pieces, len(item.AliasPieces))
-	} else {
-		it.batchPieces[it.curIndex] = it.batchPieces[it.curIndex][:len(item.AliasPieces)]
-	}
-
-	item.Pieces, err = it.aliasCache.convertAliasesToPieces(ctx, item.AliasPieces, it.batchPieces[it.curIndex])
-	if err != nil {
-		return Error.New("failed to convert aliases to pieces: %w", err)
-	}
-	item.Source = it.db.Name()
-
-	return nil
+// readPage closes the query before a cache miss in Next needs a connection.
+// AliasPieces.Scan reuses each row's buffer on subsequent pages.
+func (it *tagsqlLoopSegmentIterator) readPage(ctx context.Context) error {
+	it.curIndex = 0
+	it.batch = it.batch[:0]
+	return withRows(it.doNextQuery(ctx))(func(rows tagsql.Rows) error {
+		for rows.Next() {
+			it.batch = it.batch[:len(it.batch)+1]
+			item := &it.batch[len(it.batch)-1]
+			err := rows.Scan(
+				&item.StreamID, &item.Position,
+				&item.CreatedAt, &item.ExpiresAt, &item.RepairedAt,
+				&item.RootPieceID,
+				&item.EncryptedSize,
+				&item.PlainOffset, &item.PlainSize,
+				&item.Redundancy,
+				&item.AliasPieces,
+				&item.Placement,
+			)
+			if err != nil {
+				return Error.New("failed to scan segments: %w", err)
+			}
+		}
+		return nil
+	})
 }

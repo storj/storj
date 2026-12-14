@@ -56,7 +56,7 @@ func (db *DB) ListSegments(ctx context.Context, opts ListSegments) (result ListS
 }
 
 // ListSegments lists specified stream segments.
-func (p *PostgresAdapter) ListSegments(ctx context.Context, opts ListSegments, aliasCache *NodeAliasCache) (result ListSegmentsResult, err error) {
+func (p *PostgresAdapter) ListSegments(ctx context.Context, opts ListSegments, aliasCache *NodeAliasCache) (ListSegmentsResult, error) {
 	var rows tagsql.Rows
 	var rowsErr error
 	if opts.Range == nil {
@@ -94,51 +94,11 @@ func (p *PostgresAdapter) ListSegments(ctx context.Context, opts ListSegments, a
 		`, opts.StreamID, opts.Cursor, opts.Limit+1, opts.Range.PlainStart, opts.Range.PlainLimit)
 	}
 
-	err = withRows(rows, rowsErr)(func(rows tagsql.Rows) error {
-		for rows.Next() {
-			var segment Segment
-			var aliasPieces AliasPieces
-			err = rows.Scan(
-				&segment.Position,
-				&segment.CreatedAt, &segment.ExpiresAt,
-				&segment.RootPieceID, &segment.EncryptedKeyNonce, &segment.EncryptedKey,
-				&segment.EncryptedSize, &segment.PlainOffset, &segment.PlainSize,
-				&segment.EncryptedETag, &segment.EncryptedChecksum,
-				&segment.Redundancy,
-				&segment.InlineData, &aliasPieces,
-				&segment.Placement,
-			)
-			if err != nil {
-				return Error.New("failed to scan segments: %w", err)
-			}
-
-			segment.Pieces, err = aliasCache.ConvertAliasesToPieces(ctx, aliasPieces)
-			if err != nil {
-				return Error.New("failed to convert aliases to pieces: %w", err)
-			}
-
-			segment.StreamID = opts.StreamID
-			result.Segments = append(result.Segments, segment)
-		}
-		return nil
-	})
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return ListSegmentsResult{}, nil
-		}
-		return ListSegmentsResult{}, Error.New("unable to fetch object segments: %w", err)
-	}
-
-	if len(result.Segments) > opts.Limit {
-		result.More = true
-		result.Segments = result.Segments[:len(result.Segments)-1]
-	}
-
-	return result, nil
+	return scanSegmentsPage(ctx, opts, aliasCache, rows, rowsErr)
 }
 
 // ListSegments lists specified stream segments.
-func (t *TiDBAdapter) ListSegments(ctx context.Context, opts ListSegments, aliasCache *NodeAliasCache) (result ListSegmentsResult, err error) {
+func (t *TiDBAdapter) ListSegments(ctx context.Context, opts ListSegments, aliasCache *NodeAliasCache) (ListSegmentsResult, error) {
 	var rows tagsql.Rows
 	var rowsErr error
 	if opts.Range == nil {
@@ -176,6 +136,11 @@ func (t *TiDBAdapter) ListSegments(ctx context.Context, opts ListSegments, alias
 		`).QueryContext(ctx, opts.StreamID, opts.Cursor, opts.Cursor, opts.Range.PlainStart, opts.Range.PlainLimit, opts.Limit+1)
 	}
 
+	return scanSegmentsPage(ctx, opts, aliasCache, rows, rowsErr)
+}
+
+func scanSegmentsPage(ctx context.Context, opts ListSegments, aliasCache *NodeAliasCache, rows tagsql.Rows, rowsErr error) (result ListSegmentsResult, err error) {
+	var aliases []AliasPieces
 	err = withRows(rows, rowsErr)(func(rows tagsql.Rows) error {
 		for rows.Next() {
 			var segment Segment
@@ -194,11 +159,7 @@ func (t *TiDBAdapter) ListSegments(ctx context.Context, opts ListSegments, alias
 				return Error.New("failed to scan segments: %w", err)
 			}
 
-			segment.Pieces, err = aliasCache.ConvertAliasesToPieces(ctx, aliasPieces)
-			if err != nil {
-				return Error.New("failed to convert aliases to pieces: %w", err)
-			}
-
+			aliases = append(aliases, aliasPieces)
 			segment.StreamID = opts.StreamID
 			result.Segments = append(result.Segments, segment)
 		}
@@ -216,6 +177,14 @@ func (t *TiDBAdapter) ListSegments(ctx context.Context, opts ListSegments, alias
 		result.Segments = result.Segments[:len(result.Segments)-1]
 	}
 
+	// A cache miss needs a connection, so resolve aliases only after
+	// withRows has closed the page and released its connection.
+	for i := range result.Segments {
+		result.Segments[i].Pieces, err = aliasCache.ConvertAliasesToPieces(ctx, aliases[i])
+		if err != nil {
+			return ListSegmentsResult{}, Error.New("failed to convert aliases to pieces: %w", err)
+		}
+	}
 	return result, nil
 }
 
