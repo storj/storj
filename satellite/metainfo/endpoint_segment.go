@@ -652,9 +652,14 @@ func (endpoint *Endpoint) ListSegments(ctx context.Context, req *pb.SegmentListR
 	}
 	endpoint.usageTracking(keyInfo, req.Header, fmt.Sprintf("%T", req), streamID.Bucket)
 
-	cursor := req.CursorPosition
-	if cursor == nil {
-		cursor = &pb.SegmentPosition{}
+	// Uplink sends (0, 0) to start a listing, even with an explicit
+	// limit. Only nonzero RPC cursors identify a position to skip.
+	var cursor *metabase.SegmentPosition
+	if pos := req.CursorPosition; pos != nil && (pos.PartNumber != 0 || pos.Index != 0) {
+		cursor = &metabase.SegmentPosition{
+			Part:  uint32(pos.PartNumber),
+			Index: uint32(pos.Index),
+		}
 	}
 
 	id, err := uuid.FromBytes(streamID.StreamId)
@@ -665,11 +670,8 @@ func (endpoint *Endpoint) ListSegments(ctx context.Context, req *pb.SegmentListR
 	result, err := endpoint.metabase.ListStreamPositions(ctx, metabase.ListStreamPositions{
 		ProjectID: keyInfo.ProjectID,
 		StreamID:  id,
-		Cursor: metabase.SegmentPosition{
-			Part:  uint32(cursor.PartNumber),
-			Index: uint32(cursor.Index),
-		},
-		Limit: int(req.Limit),
+		Cursor:    cursor,
+		Limit:     int(req.Limit),
 	})
 	if err != nil {
 		return nil, endpoint.ConvertMetabaseErr(err)

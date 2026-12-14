@@ -1423,6 +1423,62 @@ func TestListSegments(t *testing.T) {
 			require.Equal(t, expectedItems, normalizeCreatedAt(resp.Items))
 		})
 
+		t.Run("initial zero cursor with default limit", func(t *testing.T) {
+			resp, err := endpoint.ListSegments(ctx, &pb.ListSegmentsRequest{
+				Header:         &pb.RequestHeader{ApiKey: apiKey.SerializeRaw()},
+				StreamId:       encodedStreamID,
+				CursorPosition: &pb.SegmentPosition{},
+			})
+			require.NoError(t, err)
+			require.Equal(t, expectedItems, normalizeCreatedAt(resp.Items))
+		})
+
+		t.Run("zero cursor with an explicit page size", func(t *testing.T) {
+			opts := &pb.ListSegmentsRequest{
+				Header:         &pb.RequestHeader{ApiKey: apiKey.SerializeRaw()},
+				StreamId:       encodedStreamID,
+				CursorPosition: &pb.SegmentPosition{},
+				Limit:          2,
+			}
+			resp, err := endpoint.ListSegments(ctx, opts)
+			require.NoError(t, err)
+			require.Equal(t, expectedItems[:2], normalizeCreatedAt(resp.Items))
+			require.True(t, resp.More)
+
+			opts.CursorPosition = resp.Items[1].Position
+			resp, err = endpoint.ListSegments(ctx, opts)
+			require.NoError(t, err)
+			require.Equal(t, expectedItems[2:4], normalizeCreatedAt(resp.Items))
+		})
+
+		t.Run("initial multipart list from uplink", func(t *testing.T) {
+			upload := *satStreamID
+			upload.MultipartObject = true
+			signed, err := metainfo.SignStreamID(ctx, signer, &upload)
+			require.NoError(t, err)
+			id, err := pb.Marshal(signed)
+			require.NoError(t, err)
+			resp, err := endpoint.ListSegments(ctx, &pb.ListSegmentsRequest{
+				Header:         &pb.RequestHeader{ApiKey: apiKey.SerializeRaw()},
+				StreamId:       id,
+				CursorPosition: &pb.SegmentPosition{},
+			})
+			require.NoError(t, err)
+			require.Equal(t, expectedItems, normalizeCreatedAt(resp.Items))
+		})
+
+		t.Run("initial zero cursor with a one-item limit", func(t *testing.T) {
+			resp, err := endpoint.ListSegments(ctx, &pb.ListSegmentsRequest{
+				Header:         &pb.RequestHeader{ApiKey: apiKey.SerializeRaw()},
+				StreamId:       encodedStreamID,
+				CursorPosition: &pb.SegmentPosition{},
+				Limit:          1,
+			})
+			require.NoError(t, err)
+			require.Equal(t, expectedItems[:1], normalizeCreatedAt(resp.Items))
+			require.True(t, resp.More)
+		})
+
 		t.Run("Limit and pagination", func(t *testing.T) {
 			opts := &pb.ListSegmentsRequest{
 				Header:   &pb.RequestHeader{ApiKey: apiKey.SerializeRaw()},

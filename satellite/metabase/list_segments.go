@@ -17,7 +17,7 @@ import (
 type ListSegments struct {
 	ProjectID uuid.UUID
 	StreamID  uuid.UUID
-	Cursor    SegmentPosition
+	Cursor    *SegmentPosition // exclusive, nil starts at the first segment
 	Limit     int
 
 	Range *StreamRange
@@ -47,6 +47,9 @@ func (db *DB) ListSegments(ctx context.Context, opts ListSegments) (result ListS
 		if opts.Range.PlainStart > opts.Range.PlainLimit {
 			return ListSegmentsResult{}, ErrInvalidRequest.New("invalid range: %d:%d", opts.Range.PlainStart, opts.Range.PlainLimit)
 		}
+		if opts.Range.PlainStart == opts.Range.PlainLimit {
+			return ListSegmentsResult{}, nil
+		}
 	}
 
 	return db.ChooseAdapter(opts.ProjectID).ListSegments(ctx, opts, db.aliasCache)
@@ -68,7 +71,7 @@ func (p *PostgresAdapter) ListSegments(ctx context.Context, opts ListSegments, a
 			FROM segments
 			WHERE
 				stream_id = $1 AND
-				($2 = 0::INT8 OR position > $2)
+				($2::INT8 IS NULL OR position > $2)
 			ORDER BY stream_id, position ASC
 			LIMIT $3
 		`, opts.StreamID, opts.Cursor, opts.Limit+1)
@@ -84,7 +87,7 @@ func (p *PostgresAdapter) ListSegments(ctx context.Context, opts ListSegments, a
 			FROM segments
 			WHERE
 				stream_id = $1 AND
-				($2 = 0::INT8 OR position > $2) AND
+				($2::INT8 IS NULL OR position > $2) AND
 				$4 < plain_offset + plain_size AND plain_offset < $5
 			ORDER BY stream_id, position ASC
 			LIMIT $3
@@ -150,7 +153,7 @@ func (t *TiDBAdapter) ListSegments(ctx context.Context, opts ListSegments, alias
 			FROM segments
 			WHERE
 				stream_id = ? AND
-				(? = 0 OR position > ?)
+				(? IS NULL OR position > ?)
 			ORDER BY stream_id, position ASC
 			LIMIT ?
 		`).QueryContext(ctx, opts.StreamID, opts.Cursor, opts.Cursor, opts.Limit+1)
@@ -166,7 +169,7 @@ func (t *TiDBAdapter) ListSegments(ctx context.Context, opts ListSegments, alias
 			FROM segments
 			WHERE
 				stream_id = ? AND
-				(? = 0 OR position > ?) AND
+				(? IS NULL OR position > ?) AND
 				? < plain_offset + plain_size AND plain_offset < ?
 			ORDER BY stream_id, position ASC
 			LIMIT ?
@@ -220,7 +223,7 @@ func (t *TiDBAdapter) ListSegments(ctx context.Context, opts ListSegments, alias
 type ListStreamPositions struct {
 	ProjectID uuid.UUID
 	StreamID  uuid.UUID
-	Cursor    SegmentPosition
+	Cursor    *SegmentPosition // exclusive, nil starts at the first segment
 	Limit     int
 
 	Range *StreamRange
@@ -270,6 +273,9 @@ func (db *DB) ListStreamPositions(ctx context.Context, opts ListStreamPositions)
 		if opts.Range.PlainStart > opts.Range.PlainLimit {
 			return ListStreamPositionsResult{}, ErrInvalidRequest.New("invalid range: %d:%d", opts.Range.PlainStart, opts.Range.PlainLimit)
 		}
+		if opts.Range.PlainStart == opts.Range.PlainLimit {
+			return ListStreamPositionsResult{}, nil
+		}
 	}
 
 	return db.ChooseAdapter(opts.ProjectID).ListStreamPositions(ctx, opts)
@@ -288,7 +294,7 @@ func (p *PostgresAdapter) ListStreamPositions(ctx context.Context, opts ListStre
 			FROM segments
 			WHERE
 				stream_id = $1 AND
-				($2 = 0::INT8 OR position > $2)
+				($2::INT8 IS NULL OR position > $2)
 			ORDER BY position ASC
 			LIMIT $3
 		`, opts.StreamID, opts.Cursor, opts.Limit+1)
@@ -301,7 +307,7 @@ func (p *PostgresAdapter) ListStreamPositions(ctx context.Context, opts ListStre
 			FROM segments
 			WHERE
 				stream_id = $1 AND
-				($2 = 0::INT8 OR position > $2) AND
+				($2::INT8 IS NULL OR position > $2) AND
 				$4 < plain_offset + plain_size AND plain_offset < $5
 			ORDER BY position ASC
 			LIMIT $3
@@ -351,7 +357,7 @@ func (t *TiDBAdapter) ListStreamPositions(ctx context.Context, opts ListStreamPo
 			FROM segments
 			WHERE
 				stream_id = ? AND
-				(? = 0 OR position > ?)
+				(? IS NULL OR position > ?)
 			ORDER BY position ASC
 			LIMIT ?
 		`).QueryContext(ctx, opts.StreamID, opts.Cursor, opts.Cursor, opts.Limit+1)
@@ -364,7 +370,7 @@ func (t *TiDBAdapter) ListStreamPositions(ctx context.Context, opts ListStreamPo
 			FROM segments
 			WHERE
 				stream_id = ? AND
-				(? = 0 OR position > ?) AND
+				(? IS NULL OR position > ?) AND
 				? < plain_offset + plain_size AND plain_offset < ?
 			ORDER BY position ASC
 			LIMIT ?

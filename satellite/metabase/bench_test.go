@@ -261,7 +261,7 @@ func (s *scenario) run(ctx *testcontext.Context, b *testing.B, db *metabase.DB) 
 		for i := 0; i < b.N; i++ {
 			for _, object := range s.objectStream {
 				m.Record(func() {
-					var cursor metabase.SegmentPosition
+					var cursor *metabase.SegmentPosition
 					for {
 						result, err := db.ListSegments(ctx, metabase.ListSegments{
 							StreamID: object.StreamID,
@@ -271,7 +271,7 @@ func (s *scenario) run(ctx *testcontext.Context, b *testing.B, db *metabase.DB) 
 						if !result.More {
 							break
 						}
-						cursor = result.Segments[len(result.Segments)-1].Position
+						cursor = &result.Segments[len(result.Segments)-1].Position
 					}
 				})
 			}

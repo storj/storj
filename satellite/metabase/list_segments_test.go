@@ -113,11 +113,26 @@ func TestListSegments(t *testing.T) {
 				},
 			}.Check(ctx, t, db)
 
+			for _, bounds := range []*metabase.StreamRange{nil, {PlainLimit: 4096}} {
+				metabasetest.ListSegments{
+					Opts: metabase.ListSegments{
+						StreamID: obj.StreamID,
+						Cursor:   &expectedSegments[0].Position,
+						Limit:    1,
+						Range:    bounds,
+					},
+					Result: metabase.ListSegmentsResult{
+						Segments: expectedSegments[1:2],
+						More:     true,
+					},
+				}.Check(ctx, t, db)
+			}
+
 			metabasetest.ListSegments{
 				Opts: metabase.ListSegments{
 					StreamID: obj.StreamID,
 					Limit:    2,
-					Cursor: metabase.SegmentPosition{
+					Cursor: &metabase.SegmentPosition{
 						Index: 1,
 					},
 				},
@@ -131,7 +146,7 @@ func TestListSegments(t *testing.T) {
 				Opts: metabase.ListSegments{
 					StreamID: obj.StreamID,
 					Limit:    2,
-					Cursor: metabase.SegmentPosition{
+					Cursor: &metabase.SegmentPosition{
 						Index: 10,
 					},
 				},
@@ -144,7 +159,7 @@ func TestListSegments(t *testing.T) {
 				Opts: metabase.ListSegments{
 					StreamID: obj.StreamID,
 					Limit:    2,
-					Cursor: metabase.SegmentPosition{
+					Cursor: &metabase.SegmentPosition{
 						Part:  1,
 						Index: 10,
 					},
@@ -325,6 +340,14 @@ func TestListSegments(t *testing.T) {
 			obj, segments := metabasetest.CreateTestObject{}.
 				Run(ctx, t, db, stream, 10)
 
+			metabasetest.ListSegments{
+				Opts: metabase.ListSegments{
+					StreamID: obj.StreamID,
+					Range:    &metabase.StreamRange{PlainStart: 128, PlainLimit: 128},
+				},
+				Result: metabase.ListSegmentsResult{},
+			}.Check(ctx, t, db)
+
 			for i := 0; i < 9; i++ {
 				metabasetest.ListSegments{
 					Opts: metabase.ListSegments{
@@ -450,11 +473,26 @@ func TestListStreamPositions(t *testing.T) {
 				},
 			}.Check(ctx, t, db)
 
+			for _, bounds := range []*metabase.StreamRange{nil, {PlainLimit: 4096}} {
+				metabasetest.ListStreamPositions{
+					Opts: metabase.ListStreamPositions{
+						StreamID: obj.StreamID,
+						Cursor:   &expectedSegments[0].Position,
+						Limit:    1,
+						Range:    bounds,
+					},
+					Result: metabase.ListStreamPositionsResult{
+						Segments: expectedSegments[1:2],
+						More:     true,
+					},
+				}.Check(ctx, t, db)
+			}
+
 			metabasetest.ListStreamPositions{
 				Opts: metabase.ListStreamPositions{
 					StreamID: obj.StreamID,
 					Limit:    2,
-					Cursor: metabase.SegmentPosition{
+					Cursor: &metabase.SegmentPosition{
 						Index: 1,
 					},
 				},
@@ -468,7 +506,7 @@ func TestListStreamPositions(t *testing.T) {
 				Opts: metabase.ListStreamPositions{
 					StreamID: obj.StreamID,
 					Limit:    2,
-					Cursor: metabase.SegmentPosition{
+					Cursor: &metabase.SegmentPosition{
 						Index: 10,
 					},
 				},
@@ -481,7 +519,7 @@ func TestListStreamPositions(t *testing.T) {
 				Opts: metabase.ListStreamPositions{
 					StreamID: obj.StreamID,
 					Limit:    2,
-					Cursor: metabase.SegmentPosition{
+					Cursor: &metabase.SegmentPosition{
 						Part:  1,
 						Index: 10,
 					},
@@ -733,6 +771,7 @@ func TestListStreamPositions(t *testing.T) {
 
 			var tests = []rangeTest{
 				{plainStart: 0, plainLimit: 0},
+				{plainStart: segmentSize / 2, plainLimit: segmentSize / 2},
 				{plainStart: totalSize, plainLimit: totalSize},
 				{plainStart: 0, plainLimit: totalSize, results: expectedSegments},
 				{plainStart: 0, plainLimit: totalSize - (segmentSize - 1), results: expectedSegments},
