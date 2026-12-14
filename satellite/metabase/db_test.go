@@ -9,14 +9,35 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
 	"storj.io/common/testcontext"
 	"storj.io/common/testrand"
 	"storj.io/storj/satellite/metabase"
 	"storj.io/storj/satellite/metabase/metabasetest"
+	"storj.io/storj/shared/dbutil/dbtest"
 	"storj.io/storj/shared/dbutil/pgutil/pgerrcode"
 	"storj.io/storj/shared/dbutil/tidbutil"
 )
+
+func TestOpenDatabaseWithMigrationClosesOnFailure(t *testing.T) {
+	var opened metabase.Adapter
+	db, err := metabase.OpenDatabaseWithMigration(t.Context(), zap.NewNop(), metabase.DatabaseConfig{
+		URL:             dbtest.PickPostgres(t),
+		MigrationUnsafe: "unknown",
+		Config: metabase.Config{
+			ApplicationName: "satellite-metabase-test",
+			TestingWrapAdapter: func(adapter metabase.Adapter) metabase.Adapter {
+				opened = adapter
+				return adapter
+			},
+		},
+	})
+	require.ErrorContains(t, err, "unsupported migration type")
+	require.Nil(t, db)
+	require.NotNil(t, opened)
+	require.ErrorContains(t, opened.Ping(t.Context()), "closed")
+}
 
 func TestNow(t *testing.T) {
 	metabasetest.Run(t, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {

@@ -39,9 +39,8 @@ func OpenDatabaseWithMigration(ctx context.Context, logger *zap.Logger, cfg Data
 		return nil, errs.New("Error creating metabase connection on satellite api: %+v", err)
 	}
 
-	err = MigrateMetainfoDB(ctx, logger, metabaseDB, cfg.MigrationUnsafe)
-	if err != nil {
-		return nil, err
+	if err := MigrateMetainfoDB(ctx, logger, metabaseDB, cfg.MigrationUnsafe); err != nil {
+		return nil, errs.Combine(err, metabaseDB.Close())
 	}
-	return metabaseDB, err
+	return metabaseDB, nil
 }
