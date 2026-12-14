@@ -5,6 +5,10 @@ package rangedloop_test
 
 import (
 	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 
@@ -18,6 +22,97 @@ import (
 	"storj.io/storj/satellite/metabase/rangedloop"
 	"storj.io/storj/satellite/metabase/rangedloop/rangedlooptest"
 )
+
+type closableAvroIterator struct {
+	avrometabase.ReaderIterator
+	closes int
+}
+
+func (it *closableAvroIterator) Close() error {
+	it.closes++
+	return nil
+}
+
+func TestAvroSharedIteratorEarlyStop(t *testing.T) {
+	files := &closableAvroIterator{ReaderIterator: avrometabase.NewFileIterator("testdata/*segments.avro*")}
+	aliases := &closableAvroIterator{ReaderIterator: avrometabase.NewFileIterator("testdata/*node_aliases.avro*")}
+	splitter := rangedloop.NewAvroSegmentsSplitter(func() (segments, nodes avrometabase.ReaderIterator) {
+		return files, aliases
+	})
+	providers, err := splitter.CreateRanges(t.Context(), 2, 1)
+	require.NoError(t, err)
+	stop := errors.New("stop pass")
+	err = providers[0].Iterate(t.Context(), func([]rangedloop.Segment) error { return stop })
+	require.ErrorIs(t, err, stop)
+	require.Zero(t, files.closes)
+	require.NoError(t, providers[1].Iterate(t.Context(), func([]rangedloop.Segment) error { return nil }))
+	require.Equal(t, 1, files.closes)
+	require.Equal(t, 1, aliases.closes)
+}
+
+func TestAvroAliasFailureClosesIterators(t *testing.T) {
+	files := &closableAvroIterator{ReaderIterator: avrometabase.NewFileIterator("testdata/*segments.avro*")}
+	aliases := &closableAvroIterator{ReaderIterator: avrometabase.NewFileIterator("[")}
+	splitter := rangedloop.NewAvroSegmentsSplitter(func() (segments, nodes avrometabase.ReaderIterator) {
+		return files, aliases
+	})
+	_, err := splitter.CreateRanges(t.Context(), 2, 1)
+	require.Error(t, err)
+	require.Equal(t, 1, files.closes)
+	require.Equal(t, 1, aliases.closes)
+}
+
+func TestAvroTruncatedFile(t *testing.T) {
+	data, err := os.ReadFile("testdata/segments.avro-00000-of-00001")
+	require.NoError(t, err)
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "1.avro"), data, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "2.avro"), data[:len(data)-1], 0600))
+
+	splitter := rangedloop.NewAvroSegmentsSplitter(func() (segments, aliases avrometabase.ReaderIterator) {
+		return avrometabase.NewFileIterator(filepath.Join(dir, "*.avro")),
+			avrometabase.NewFileIterator("testdata/*node_aliases.avro*")
+	})
+	finished := false
+	observer := &rangedlooptest.CallbackObserver{
+		OnFinish: func(context.Context) error {
+			finished = true
+			return nil
+		},
+	}
+	service := rangedloop.NewService(zaptest.NewLogger(t), rangedloop.Config{BatchSize: 3}, splitter, []rangedloop.Observer{observer})
+	defer func() { require.NoError(t, service.Close()) }()
+	_, err = service.RunOnce(t.Context())
+	require.ErrorContains(t, err, "unexpected EOF")
+	require.False(t, finished)
+}
+
+type failingCloseIterator struct{ avrometabase.ReaderIterator }
+
+func (it failingCloseIterator) Next(ctx context.Context) (io.ReadCloser, error) {
+	reader, err := it.ReaderIterator.Next(ctx)
+	if reader == nil || err != nil {
+		return reader, err
+	}
+	return failingCloseReader{reader}, nil
+}
+
+type failingCloseReader struct{ io.ReadCloser }
+
+func (r failingCloseReader) Close() error {
+	return errors.Join(r.ReadCloser.Close(), errors.New("Avro close failed"))
+}
+
+func TestAvroCloseError(t *testing.T) {
+	splitter := rangedloop.NewAvroSegmentsSplitter(func() (segments, aliases avrometabase.ReaderIterator) {
+		return failingCloseIterator{avrometabase.NewFileIterator("testdata/*segments.avro*")},
+			avrometabase.NewFileIterator("testdata/*node_aliases.avro*")
+	})
+	providers, err := splitter.CreateRanges(t.Context(), 1, 3)
+	require.NoError(t, err)
+	err = providers[0].Iterate(t.Context(), func([]rangedloop.Segment) error { return nil })
+	require.ErrorContains(t, err, "Avro close failed")
+}
 
 func TestAvro(t *testing.T) {
 	// this test is using Avro files exported from a change stream
@@ -33,10 +128,10 @@ func TestAvro(t *testing.T) {
 			BatchSize:   batchSize,
 		}
 
-		segmentsAvroIterator := avrometabase.NewFileIterator("./testdata/*segments.avro*")
-		nodeAliasesAvroIterator := avrometabase.NewFileIterator("./testdata/*node_aliases.avro*")
-
-		splitter := rangedloop.NewAvroSegmentsSplitter(segmentsAvroIterator, nodeAliasesAvroIterator)
+		splitter := rangedloop.NewAvroSegmentsSplitter(func() (segments, aliases avrometabase.ReaderIterator) {
+			return avrometabase.NewFileIterator("testdata/*segments.avro*"),
+				avrometabase.NewFileIterator("testdata/*node_aliases.avro*")
+		})
 
 		segments := []rangedloop.Segment{}
 
@@ -76,5 +171,12 @@ func TestAvro(t *testing.T) {
 			}
 		}
 		require.Equal(t, 10, expiredCount)
+
+		// A sharded GC run makes another pass over the same export.
+		segments = nil
+		_, err = service.RunOnce(ctx)
+		require.NoError(t, err)
+		require.Len(t, segments, 20)
+		require.NoError(t, service.Close())
 	}
 }

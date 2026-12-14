@@ -6,6 +6,8 @@ package rangedloop
 import (
 	"context"
 	"errors"
+	"io"
+	"sync/atomic"
 
 	"github.com/linkedin/goavro/v2"
 	"github.com/zeebo/errs"
@@ -21,16 +23,12 @@ var stopErr = errs.New("stop")
 
 // AvroSegmentsSplitter segments splitter for Avro files.
 type AvroSegmentsSplitter struct {
-	segmentsAvroIterator    avrometabase.ReaderIterator
-	nodeAliasesAvroIterator avrometabase.ReaderIterator
+	newIterators func() (segments, aliases avrometabase.ReaderIterator)
 }
 
-// NewAvroSegmentsSplitter creates a new AvroSegmentsSplitter.
-func NewAvroSegmentsSplitter(segmentsAvroIterator, nodeAliasesAvroIterator avrometabase.ReaderIterator) *AvroSegmentsSplitter {
-	return &AvroSegmentsSplitter{
-		segmentsAvroIterator:    segmentsAvroIterator,
-		nodeAliasesAvroIterator: nodeAliasesAvroIterator,
-	}
+// NewAvroSegmentsSplitter opens fresh segment and node alias iterators for each pass.
+func NewAvroSegmentsSplitter(newIterators func() (segments, aliases avrometabase.ReaderIterator)) *AvroSegmentsSplitter {
+	return &AvroSegmentsSplitter{newIterators: newIterators}
 }
 
 // ReadsSnapshot is always true: the Avro export is a single snapshot of the
@@ -45,8 +43,28 @@ func (s *AvroSegmentsSplitter) CreateRanges(ctx context.Context, nRanges int, ba
 		nRanges = 1
 	}
 
+	segments, aliases := s.newIterators()
+	// Providers share the segment iterator. A worker reaching EOF can
+	// still have siblings reading previously opened objects.
+	var release func() error
+	if closer, ok := segments.(io.Closer); ok {
+		defer func() {
+			if err != nil {
+				err = errs.Combine(err, closer.Close())
+			}
+		}()
+		var remaining atomic.Int64
+		remaining.Store(int64(nRanges))
+		release = func() error {
+			if remaining.Add(-1) == 0 {
+				return closer.Close()
+			}
+			return nil
+		}
+	}
+
 	nodeAliases := []metabase.NodeAliasEntry{}
-	iterator := avrometabase.NewNodeAliasesIterator(s.nodeAliasesAvroIterator)
+	iterator := avrometabase.NewNodeAliasesIterator(aliases)
 	for nodeAlias, err := range iterator.Iterate(ctx) {
 		if err != nil {
 			return nil, Error.Wrap(err)
@@ -58,7 +76,8 @@ func (s *AvroSegmentsSplitter) CreateRanges(ctx context.Context, nRanges int, ba
 	providers := make([]SegmentProvider, nRanges)
 	for i := 0; i < nRanges; i++ {
 		providers[i] = &AvroSegmentProvider{
-			segmentsAvroIterator: s.segmentsAvroIterator,
+			segmentsAvroIterator: segments,
+			release:              release,
 			nodeAliasCache:       metabase.NewNodeAliasCache(&readOnlyNodeAliasDB{entries: nodeAliases}, true),
 			batchSize:            batchSize,
 		}
@@ -70,6 +89,7 @@ func (s *AvroSegmentsSplitter) CreateRanges(ctx context.Context, nRanges int, ba
 // AvroSegmentProvider provides segments from Avro files.
 type AvroSegmentProvider struct {
 	segmentsAvroIterator avrometabase.ReaderIterator
+	release              func() error
 	nodeAliasCache       *metabase.NodeAliasCache
 
 	batchSize int
@@ -85,8 +105,12 @@ func (p *AvroSegmentProvider) Range() UUIDRange {
 func (p *AvroSegmentProvider) Iterate(ctx context.Context, fn func([]Segment) error) (err error) {
 	defer mon.Task()(&ctx)(&err)
 
+	if p.release != nil {
+		defer func() { err = errs.Combine(err, p.release()) }()
+	}
+
 	for {
-		err := func() error {
+		err := func() (err error) {
 			reader, err := p.segmentsAvroIterator.Next(ctx)
 			if err != nil {
 				return err
@@ -130,6 +154,9 @@ func (p *AvroSegmentProvider) Iterate(ctx context.Context, fn func([]Segment) er
 				}
 			}
 
+			if err := ocfr.Err(); err != nil {
+				return errs.Wrap(err)
+			}
 			if len(segments) > 0 {
 				if err := fn(segments); err != nil {
 					return err

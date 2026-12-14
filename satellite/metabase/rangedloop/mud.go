@@ -26,9 +26,10 @@ func Module(ball *mud.Ball) {
 	mud.Provide[*MetabaseRangeSplitter](ball, NewMetabaseRangeSplitter)
 	config.RegisterConfig[SplitterConfig](ball, "avro.gcs")
 	mud.Provide[*AvroSegmentsSplitter](ball, func(cfg SplitterConfig) *AvroSegmentsSplitter {
-		nodeAliasesIterator := avrometabase.NewGCSIterator(cfg.Bucket, cfg.NodeAliasPattern)
-		segmentIterator := avrometabase.NewGCSIterator(cfg.Bucket, cfg.SegmentPattern)
-		return NewAvroSegmentsSplitter(segmentIterator, nodeAliasesIterator)
+		return NewAvroSegmentsSplitter(func() (segments, aliases avrometabase.ReaderIterator) {
+			return avrometabase.NewGCSIterator(cfg.Bucket, cfg.SegmentPattern),
+				avrometabase.NewGCSIterator(cfg.Bucket, cfg.NodeAliasPattern)
+		})
 	})
 	mud.RegisterInterfaceImplementation[RangeSplitter, *MetabaseRangeSplitter](ball)
 	// Only the jobs that pin a safepoint themselves may be configured with one;

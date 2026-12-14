@@ -52,13 +52,12 @@
 // GCSIterator (iterator.go:70):
 //   - Reads Avro files from Google Cloud Storage
 //   - Uses GCS object name patterns for matching
-//   - Requires authenticated GCS client
-//   - Example: NewGCSIterator(client, "my-bucket", "segments/")
+//   - Creates its own client on the first call to Next
 //
 // Usage:
 //
-//	client, _ := storage.NewClient(ctx)
-//	iter := avrometabase.NewGCSIterator(client, "bucket", "prefix")
+//	iter := avrometabase.NewGCSIterator("bucket", "prefix")
+//	defer iter.Close()
 //	for {
 //	    reader, err := iter.Next(ctx)
 //	    if reader == nil { break }

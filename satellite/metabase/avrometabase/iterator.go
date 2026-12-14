@@ -22,7 +22,8 @@ import (
 
 var stopErr = errs.New("stop")
 
-// ReaderIterator is an iterator over Avro files.
+// ReaderIterator is an iterator over Avro files. If it implements io.Closer,
+// the owner must close it once all readers have finished.
 type ReaderIterator interface {
 	Next(ctx context.Context) (io.ReadCloser, error)
 }
@@ -32,6 +33,7 @@ type FileIterator struct {
 	pattern string
 
 	initOnce sync.Once
+	initErr  error
 
 	mu           sync.Mutex
 	files        []string
@@ -50,12 +52,11 @@ func (a *FileIterator) Next(ctx context.Context) (io.ReadCloser, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	var err error
 	a.initOnce.Do(func() {
-		a.files, err = filepath.Glob(a.pattern)
+		a.files, a.initErr = filepath.Glob(a.pattern)
 	})
-	if err != nil {
-		return nil, errs.New("failed to get files list: %v", err)
+	if a.initErr != nil {
+		return nil, errs.New("failed to get files list: %w", a.initErr)
 	}
 
 	if a.currentIndex >= len(a.files) {
@@ -78,7 +79,9 @@ type GCSIterator struct {
 	pattern string
 
 	initOnce sync.Once
+	initErr  error
 
+	closed   bool
 	client   *storage.Client
 	mu       sync.Mutex
 	iterator *storage.ObjectIterator
@@ -92,20 +95,31 @@ func NewGCSIterator(bucket, pattern string) *GCSIterator {
 	}
 }
 
-// Next returns the next Avro file.
-func (a *GCSIterator) Next(ctx context.Context) (rc io.ReadCloser, err error) {
+// Close releases the client after the last consumer finishes.
+func (a *GCSIterator) Close() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.closed {
+		return nil
+	}
+	a.closed = true
+	if a.client != nil {
+		return a.client.Close()
+	}
+	return nil
+}
 
-	defer func() {
-		if a.client != nil && !(rc != nil && err == nil) {
-			err = errs.Combine(err, a.client.Close())
-		}
-	}()
+// Next returns the next Avro file. Call Close when all consumers are done.
+func (a *GCSIterator) Next(ctx context.Context) (io.ReadCloser, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return nil, io.ErrClosedPipe
+	}
 
 	a.initOnce.Do(func() {
-		a.client, err = storage.NewClient(ctx)
-		if err != nil {
+		a.client, a.initErr = storage.NewClient(ctx)
+		if a.initErr != nil {
 			return
 		}
 
@@ -113,8 +127,8 @@ func (a *GCSIterator) Next(ctx context.Context) (rc io.ReadCloser, err error) {
 			MatchGlob: a.pattern,
 		})
 	})
-	if err != nil {
-		return nil, errs.New("failed to create GCS storage client: %v", err)
+	if a.initErr != nil {
+		return nil, errs.New("failed to create GCS storage client: %w", a.initErr)
 	}
 
 	attr, err := a.iterator.Next()
@@ -135,6 +149,18 @@ func (a *GCSIterator) Next(ctx context.Context) (rc io.ReadCloser, err error) {
 // iterateAvroRecords is a generic helper for iterating over Avro records.
 func iterateAvroRecords[T any](ctx context.Context, readerIterator ReaderIterator, parseRecord func(context.Context, map[string]any) (T, error)) iter.Seq2[T, error] {
 	return func(yield func(T, error) bool) {
+		// Close on parse errors and early stops as well as end of input.
+		// Only exhaustion permits a final yield to report a close error.
+		exhausted := false
+		if closer, ok := readerIterator.(io.Closer); ok {
+			defer func() {
+				if err := closer.Close(); err != nil && exhausted {
+					var zero T
+					yield(zero, errs.Wrap(err))
+				}
+			}()
+		}
+
 		for {
 			err := func() (err error) {
 				reader, err := readerIterator.Next(ctx)
@@ -143,6 +169,7 @@ func iterateAvroRecords[T any](ctx context.Context, readerIterator ReaderIterato
 				}
 
 				if reader == nil {
+					exhausted = true
 					return stopErr
 				}
 
@@ -171,7 +198,7 @@ func iterateAvroRecords[T any](ctx context.Context, readerIterator ReaderIterato
 						}
 					}
 				}
-				return nil
+				return errs.Wrap(ocfReader.Err())
 			}()
 			if errors.Is(err, stopErr) {
 				break
