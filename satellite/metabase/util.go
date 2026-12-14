@@ -12,12 +12,12 @@ import (
 )
 
 func withRows(rows tagsql.Rows, err error) func(func(tagsql.Rows) error) error {
-	return func(callback func(tagsql.Rows) error) error {
+	return func(callback func(tagsql.Rows) error) (rerr error) {
 		if err != nil {
 			return err
 		}
-		err := callback(rows)
-		return errs.Combine(rows.Err(), rows.Close(), err)
+		defer func() { rerr = errs.Combine(rows.Err(), rows.Close(), rerr) }()
+		return callback(rows)
 	}
 }
 

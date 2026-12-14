@@ -11,19 +11,21 @@ import (
 	"storj.io/storj/shared/tagsql"
 )
 
-// WithTx is a helper method which executes callback in transaction scope.
-func WithTx(ctx context.Context, db tagsql.DB, cb func(ctx context.Context, tx tagsql.Tx) error) error {
+// WithTx commits the transaction only if cb returns nil.
+func WithTx(ctx context.Context, db tagsql.DB, cb func(ctx context.Context, tx tagsql.Tx) error) (err error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
+		return errs.Wrap(err)
+	}
+	commit := false
+	defer func() {
+		if !commit {
+			err = errs.Combine(err, errs.Wrap(tx.Rollback()))
+		}
+	}()
+	if err := cb(ctx, tx); err != nil {
 		return err
 	}
-	defer func() {
-		if err != nil {
-			err = errs.Combine(err, tx.Rollback())
-			return
-		}
-
-		err = tx.Commit()
-	}()
-	return cb(ctx, tx)
+	commit = true
+	return errs.Wrap(tx.Commit())
 }

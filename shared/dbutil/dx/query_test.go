@@ -247,6 +247,18 @@ func runDoTests(ctx context.Context, t *testing.T, tempDB *dbutil.TempDatabase) 
 		require.Equal(t, []int64{1, 2, 3}, ids)
 	})
 
+	t.Run("WithRows closes rows on panic", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		before := db.Stats().InUse
+		require.PanicsWithValue(t, "stop", func() {
+			_ = dx.WithRows(db.QueryContext(ctx, "SELECT id FROM items"))(func(rows dx.Rows) error {
+				panic("stop")
+			})
+		})
+		require.Equal(t, before, db.Stats().InUse)
+	})
+
 	t.Run("WithRows propagates query error", func(t *testing.T) {
 		sentinel := errInjected{}
 		err := dx.WithRows(nil, sentinel)(func(rows dx.Rows) error {

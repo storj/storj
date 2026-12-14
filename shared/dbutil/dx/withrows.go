@@ -24,11 +24,11 @@ import (
 //	    return nil
 //	})
 func WithRows(rows tagsql.Rows, err error) func(func(Rows) error) error {
-	return func(callback func(Rows) error) error {
+	return func(callback func(Rows) error) (rerr error) {
 		if err != nil {
 			return err
 		}
-		cberr := callback(rows)
-		return errs.Combine(cberr, rows.Err(), rows.Close())
+		defer func() { rerr = errs.Combine(rerr, rows.Err(), rows.Close()) }()
+		return callback(rows)
 	}
 }

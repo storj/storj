@@ -4,12 +4,15 @@
 package txutil_test
 
 import (
+	"context"
 	"errors"
 	"testing"
 
+	_ "github.com/mattn/go-sqlite3"
 	"github.com/stretchr/testify/require"
 
 	"storj.io/storj/shared/dbutil/txutil"
+	"storj.io/storj/shared/tagsql"
 )
 
 func TestRetry(t *testing.T) {
@@ -58,4 +61,25 @@ func TestRetry(t *testing.T) {
 		require.Equal(t, 10, retries)
 		require.Equal(t, 11, attempts)
 	})
+}
+
+func TestWithTxRollsBackOnPanic(t *testing.T) {
+	ctx := t.Context()
+	db, err := tagsql.Open(ctx, "sqlite3", ":memory:", nil)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+	db.SetMaxOpenConns(1)
+	_, err = db.ExecContext(ctx, "CREATE TABLE items (id INTEGER PRIMARY KEY)")
+	require.NoError(t, err)
+
+	require.PanicsWithValue(t, "stop", func() {
+		_ = txutil.WithTx(ctx, db, nil, func(ctx context.Context, tx tagsql.Tx) error {
+			_, err := tx.ExecContext(ctx, "INSERT INTO items VALUES (1)")
+			require.NoError(t, err)
+			panic("stop")
+		})
+	})
+	var count int
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM items").Scan(&count))
+	require.Zero(t, count)
 }

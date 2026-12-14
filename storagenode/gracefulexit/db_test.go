@@ -13,6 +13,7 @@ import (
 	"storj.io/common/testrand"
 	"storj.io/storj/storagenode"
 	"storj.io/storj/storagenode/satellites"
+	"storj.io/storj/storagenode/storagenodedb"
 	"storj.io/storj/storagenode/storagenodedb/storagenodedbtest"
 )
 
@@ -69,5 +70,24 @@ func TestDB(t *testing.T) {
 			require.False(t, satellite.AddedAt.IsZero())
 			require.EqualValues(t, 3, satellite.Status)
 		}
+	})
+}
+
+func TestDBFailedGracefulExit(t *testing.T) {
+	storagenodedbtest.Run(t, func(ctx *testcontext.Context, t *testing.T, db storagenode.DB) {
+		// Reject the progress write after the satellite status has changed.
+		rawDBs := db.(*storagenodedb.DB).RawDatabases()
+		_, err := rawDBs[storagenodedb.SatellitesDBName].GetDB().ExecContext(ctx, `
+			CREATE TRIGGER reject_progress BEFORE INSERT ON satellite_exit_progress
+			BEGIN SELECT RAISE(ABORT, 'progress write failed'); END`)
+		require.NoError(t, err)
+
+		nodeID := testrand.NodeID()
+		require.NoError(t, db.Satellites().SetAddressAndStatus(ctx, nodeID, "example.test", satellites.Normal))
+		err = db.Satellites().InitiateGracefulExit(ctx, nodeID, time.Now(), 5000)
+		require.ErrorContains(t, err, "progress write failed")
+		satellite, err := db.Satellites().GetSatellite(ctx, nodeID)
+		require.NoError(t, err)
+		require.Equal(t, satellites.Normal, satellite.Status)
 	})
 }

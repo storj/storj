@@ -381,6 +381,22 @@ func TestListVerifySegments(t *testing.T) {
 
 func TestListBucketStreamIDs(t *testing.T) {
 	metabasetest.Run(t, func(ctx *testcontext.Context, t *testing.T, db *metabase.DB) {
+		t.Run("close rows on callback panic", func(t *testing.T) {
+			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+			obj := metabasetest.CreateObject(ctx, t, db, metabasetest.RandObjectStream(), 0)
+			pool := db.ChooseAdapter(obj.ProjectID).(tagSqlDB).UnderlyingDB()
+			before := pool.Stats().InUse
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			require.PanicsWithValue(t, "stop", func() {
+				opts := metabase.ListBucketStreamIDs{Bucket: obj.Location().Bucket(), Limit: 1}
+				_ = db.ListBucketStreamIDs(ctx, opts, func(context.Context, []uuid.UUID) error {
+					panic("stop")
+				})
+			})
+			require.Equal(t, before, pool.Stats().InUse)
+		})
+
 		t.Run("many objects segments", func(t *testing.T) {
 			defer metabasetest.DeleteAll{}.Check(ctx, t, db)
 

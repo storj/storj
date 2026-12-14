@@ -79,15 +79,18 @@ func withTxOnce(ctx context.Context, db tagsql.DB, txOpts *sql.TxOptions, fn fun
 	if err != nil {
 		return errs.Wrap(err), nil
 	}
+	commit := false
 	defer func() {
-		if err == nil {
-			err = tx.Commit()
-		} else {
+		if !commit {
 			rollbackErr = tx.Rollback()
 		}
 	}()
 
-	return fn(ctx, tx), nil
+	if err := fn(ctx, tx); err != nil {
+		return err, nil
+	}
+	commit = true
+	return tx.Commit(), nil
 }
 
 type insideTx struct{}
