@@ -4,10 +4,10 @@
 package metabase
 
 import (
+	"encoding/binary"
 	"math/bits"
 
 	"storj.io/common/storj"
-	"storj.io/storj/shared/nodeidmap"
 )
 
 // NodeAliasValues stores observer values by alias, with a map for outliers.
@@ -57,7 +57,9 @@ type NodeAliasMap struct {
 	blocks   []aliasBlock
 	outliers map[NodeAlias]uint32
 	maxAlias NodeAlias
-	alias    nodeidmap.Map[NodeAlias]
+
+	slots    []nodeIDSlot
+	overflow map[storj.NodeID]NodeAlias
 }
 
 // An aliasBlock covers 64 consecutive aliases. Each set bit accounts for
@@ -125,10 +127,7 @@ func newNodeAliasMap(entries []NodeAliasEntry, previous *NodeAliasMap) *NodeAlia
 			}
 		}
 	}
-	m.alias = nodeidmap.MakeSized[NodeAlias](len(m.entries))
-	for _, entry := range m.entries {
-		m.alias.Store(entry.ID, entry.Alias)
-	}
+	m.indexNodeIDs()
 	return m
 }
 
@@ -167,13 +166,71 @@ func (m *NodeAliasMap) Node(alias NodeAlias) (storj.NodeID, bool) {
 	return id, !id.IsZero()
 }
 
-// Alias returns alias for the given node ID.
-func (m *NodeAliasMap) Alias(node storj.NodeID) (x NodeAlias, ok bool) {
-	x, ok = m.alias.Load(node)
-	if !ok {
+// Limit the work for IDs with a common prefix. Longer clusters go into
+// a Go map keyed by the full ID.
+const nodeIDProbes = 8
+
+type nodeIDSlot struct {
+	tag uint32
+	row uint32 // index into entries plus one, or zero for an empty slot
+}
+
+// Node IDs are hashes. Use the first four bytes for the starting slot
+// and the next four to skip unlikely matches without loading a whole ID.
+func (m *NodeAliasMap) indexNodeIDs() {
+	if len(m.entries) == 0 {
+		return
+	}
+
+	// A power of two with at least two slots per node keeps probes short.
+	m.slots = make([]nodeIDSlot, 1<<bits.Len(2*uint(len(m.entries))-1))
+	mask := uint32(len(m.slots) - 1)
+next:
+	for i := range m.entries {
+		entry := &m.entries[i]
+		start := binary.LittleEndian.Uint32(entry.ID[:4])
+		for probe := uint32(0); probe < nodeIDProbes; probe++ {
+			slot := &m.slots[(start+probe)&mask]
+			if slot.row == 0 {
+				slot.tag = binary.LittleEndian.Uint32(entry.ID[4:8])
+				slot.row = uint32(i + 1)
+				continue next
+			}
+		}
+
+		if m.overflow == nil {
+			m.overflow = make(map[storj.NodeID]NodeAlias)
+		}
+		m.overflow[entry.ID] = entry.Alias
+	}
+}
+
+// Alias returns the alias for the given node ID.
+func (m *NodeAliasMap) Alias(node storj.NodeID) (NodeAlias, bool) {
+	if len(m.slots) == 0 {
 		return -1, false
 	}
-	return x, true
+
+	mask := uint32(len(m.slots) - 1)
+	start := binary.LittleEndian.Uint32(node[:4])
+	tag := binary.LittleEndian.Uint32(node[4:8])
+	for probe := uint32(0); probe < nodeIDProbes; probe++ {
+		slot := m.slots[(start+probe)&mask]
+		if slot.row == 0 {
+			return -1, false
+		}
+		if slot.tag == tag {
+			entry := &m.entries[slot.row-1]
+			if entry.ID == node {
+				return entry.Alias, true
+			}
+		}
+	}
+
+	if alias, ok := m.overflow[node]; ok {
+		return alias, true
+	}
+	return -1, false
 }
 
 // Nodes returns NodeID-s for the given aliases and aliases that are not in this map.
@@ -223,7 +280,7 @@ func (m *NodeAliasMap) Size() int {
 		return 0
 	}
 
-	return m.alias.Count()
+	return len(m.entries)
 }
 
 // Max returns the largest node alias in this map, -1 otherwise. Contrast with Size.

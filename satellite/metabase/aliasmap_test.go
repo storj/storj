@@ -217,6 +217,30 @@ func TestNodeAliasMap(t *testing.T) {
 	}
 }
 
+func TestNodeAliasMapCollidingPrefixes(t *testing.T) {
+	// All IDs start at the last slot and have the same tag. Lookups must
+	// wrap around the end of the table and find entries in the overflow map.
+	entries := make([]metabase.NodeAliasEntry, 64)
+	for i := range entries {
+		entries[i] = metabase.NodeAliasEntry{
+			ID:    storj.NodeID{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 20: byte(i)},
+			Alias: metabase.NodeAlias(i * 101),
+		}
+	}
+	m := metabase.NewNodeAliasMap(entries[:32])
+	m.Merge(metabase.NewNodeAliasMap(entries[32:]))
+	for _, entry := range entries {
+		alias, ok := m.Alias(entry.ID)
+		require.True(t, ok)
+		require.Equal(t, entry.Alias, alias)
+
+		entry.ID[21] = 1
+		alias, ok = m.Alias(entry.ID)
+		require.False(t, ok)
+		require.Equal(t, metabase.NodeAlias(-1), alias)
+	}
+}
+
 func TestNodeAliasMap_SamePrefix(t *testing.T) {
 	n1 := storj.NodeID{0, 1, 2, 3, 1}
 	n2 := storj.NodeID{0, 1, 2, 3, 2}
