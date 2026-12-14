@@ -407,6 +407,14 @@ func (endpoint *Endpoint) isValid(ctx context.Context, log *zap.Logger, order *p
 		mon.Event("order_not_valid_window_mismatch")
 		return false
 	}
+	// The amount is signed only by the uplink, which can be colluding with the
+	// storage node. A negative amount would reduce the settled totals, or
+	// inflate them by wrapping around.
+	if order.Amount < 0 {
+		log.Debug("invalid settlement: negative amount")
+		mon.Event("order_not_valid_negative_amount")
+		return false
+	}
 	if orderLimit.Limit < order.Amount {
 		log.Debug("invalid settlement: amounts mismatch")
 		mon.Event("order_not_valid_amounts_mismatch")

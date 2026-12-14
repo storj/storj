@@ -4,6 +4,7 @@
 package orders_test
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -431,6 +432,122 @@ func TestSettlementWithWindowEndpointErrors(t *testing.T) {
 				require.EqualValues(t, 0, newBbw)
 			})
 		}
+	})
+}
+
+func TestSettlementWithWindowEndpointNegativeAmount(t *testing.T) {
+	testplanet.Run(t, testplanet.Config{
+		SatelliteCount: 1, StorageNodeCount: 2, UplinkCount: 1,
+	}, func(t *testing.T, ctx *testcontext.Context, planet *testplanet.Planet) {
+		satellite := planet.Satellites[0]
+		ordersDB := satellite.Orders.DB
+		now := time.Now()
+		projectID := testrand.UUID()
+		key := satellite.Config.Orders.EncryptionKeys.Default
+
+		// stop the async flush because we want to be sure when some values are
+		// written to avoid races
+		satellite.Orders.Chore.Loop.Pause()
+
+		piecePublicKey, piecePrivateKey, err := storj.NewPieceKey()
+		require.NoError(t, err)
+
+		// signedOrder creates a GET order limit signed by the satellite and an
+		// order signed by the uplink, as a node colluding with an uplink could
+		// produce.
+		signedOrder := func(t *testing.T, nodeID storj.NodeID, bucketName metabase.BucketName, amount int64) *pb.SettlementRequest {
+			serialNumber := testrand.SerialNumber()
+			encrypted, err := key.EncryptMetadata(serialNumber, &internalpb.OrderLimitMetadata{
+				CompactProjectBucketPrefix: metabase.BucketLocation{ProjectID: projectID, BucketName: bucketName}.CompactPrefix(),
+			})
+			require.NoError(t, err)
+
+			orderLimit, err := signing.SignOrderLimit(ctx, signing.SignerFromFullIdentity(satellite.Identity), &pb.OrderLimit{
+				SerialNumber:           serialNumber,
+				SatelliteId:            satellite.ID(),
+				UplinkPublicKey:        piecePublicKey,
+				StorageNodeId:          nodeID,
+				PieceId:                storj.NewPieceID(),
+				Action:                 pb.PieceAction_GET,
+				Limit:                  1000,
+				OrderCreation:          now,
+				OrderExpiration:        now.Add(24 * time.Hour),
+				EncryptedMetadataKeyId: key.ID[:],
+				EncryptedMetadata:      encrypted,
+			})
+			require.NoError(t, err)
+
+			order, err := signing.SignUplinkOrder(ctx, piecePrivateKey, &pb.Order{
+				SerialNumber: serialNumber,
+				Amount:       amount,
+			})
+			require.NoError(t, err)
+
+			return &pb.SettlementRequest{Limit: orderLimit, Order: order}
+		}
+
+		settle := func(t *testing.T, node *testplanet.StorageNode, requests ...*pb.SettlementRequest) *pb.SettlementWithWindowResponse {
+			conn, err := node.Dialer.DialNodeURL(ctx, storj.NodeURL{ID: satellite.ID(), Address: satellite.Addr()})
+			require.NoError(t, err)
+			defer ctx.Check(conn.Close)
+
+			stream, err := pb.NewDRPCOrdersClient(conn).SettlementWithWindow(ctx)
+			require.NoError(t, err)
+			defer ctx.Check(stream.Close)
+
+			for _, request := range requests {
+				require.NoError(t, stream.Send(request))
+			}
+			resp, err := stream.CloseAndRecv()
+			require.NoError(t, err)
+			return resp
+		}
+
+		requireSettled := func(t *testing.T, nodeID storj.NodeID, bucketName metabase.BucketName, expected int64) {
+			satellite.Orders.Chore.Loop.TriggerWait()
+
+			snbw, err := ordersDB.GetStorageNodeBandwidth(ctx, nodeID, time.Time{}, now.Add(time.Hour))
+			require.NoError(t, err)
+			require.EqualValues(t, expected, snbw, "storage node settled bandwidth")
+
+			_, _, bucketbw, err := ordersDB.TestGetBucketBandwidth(ctx, projectID, []byte(bucketName), time.Time{}, now.Add(time.Hour))
+			require.NoError(t, err)
+			require.EqualValues(t, expected, bucketbw, "bucket settled bandwidth")
+		}
+
+		t.Run("negative amounts wrapping to a positive total", func(t *testing.T) {
+			node := planet.StorageNodes[0]
+			bucketName := metabase.BucketName("wrap")
+
+			// math.MinInt64 + (target + math.MinInt64) wraps around to target.
+			const target = int64(1e15) // 1 PB
+			resp := settle(t, node,
+				signedOrder(t, node.ID(), bucketName, math.MinInt64),
+				signedOrder(t, node.ID(), bucketName, target+math.MinInt64),
+			)
+			require.Equal(t, &pb.SettlementWithWindowResponse{
+				Status:        pb.SettlementWithWindowResponse_REJECTED,
+				ActionSettled: nil,
+			}, resp)
+
+			requireSettled(t, node.ID(), bucketName, 0)
+		})
+
+		t.Run("negative amount next to a valid order", func(t *testing.T) {
+			node := planet.StorageNodes[1]
+			bucketName := metabase.BucketName("mixed")
+
+			resp := settle(t, node,
+				signedOrder(t, node.ID(), bucketName, 50),
+				signedOrder(t, node.ID(), bucketName, -30),
+			)
+			require.Equal(t, &pb.SettlementWithWindowResponse{
+				Status:        pb.SettlementWithWindowResponse_ACCEPTED,
+				ActionSettled: map[int32]int64{int32(pb.PieceAction_GET): 50},
+			}, resp)
+
+			requireSettled(t, node.ID(), bucketName, 50)
+		})
 	})
 }
 
