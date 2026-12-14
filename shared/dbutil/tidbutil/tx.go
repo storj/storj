@@ -667,7 +667,7 @@ func WithTxOptions(ctx context.Context, db tagsql.DB, opts TxOptions, fn func(ct
 	// An error tagged errAfterCommit must not retry even if it looks retryable:
 	// COMMIT has already been dispatched (see errAfterCommit for why).
 	shouldRetry := func(err error) bool {
-		return !errAfterCommit.Has(err) && (retrydb.ShouldRetry(err) || isTransactionConflict(err))
+		return !errAfterCommit.Has(err) && (retrydb.ShouldRetryTransaction(err) || isTransactionConflict(err))
 	}
 	retries, err := txutil.Retry(shouldRetry, func() error {
 		return runTxOnce(ctx, db, prelude, fn)

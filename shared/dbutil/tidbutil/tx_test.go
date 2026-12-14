@@ -599,11 +599,8 @@ func TestWithTx_RollbackOnCommitFailure(t *testing.T) {
 	require.Equal(t, 1, hasThree)
 }
 
-// TestWithTx_RetriesOnRetryableError surfaces a synthetic InnoDB deadlock
-// (ER_LOCK_DEADLOCK = 1213) from fn for the first two attempts. WithTx must
-// roll back each failing attempt and re-run fn, so only the final commit
-// persists. This also confirms the pinned connection's per-statement retry is
-// disabled — otherwise the deadlock would be retried at the wrong layer.
+// TestWithTx_RetriesOnRetryableError checks that a deadlock and a pessimistic
+// lock retry limit both roll back the attempt and retry the entire transaction.
 func TestWithTx_RetriesOnRetryableError(t *testing.T) {
 	connstr, _, _ := strings.Cut(dbtest.PickTiDB(t), "!!master=")
 
@@ -616,15 +613,20 @@ func TestWithTx_RetriesOnRetryableError(t *testing.T) {
 	_, err = testDB.DB.ExecContext(ctx, `CREATE TABLE t (id INT PRIMARY KEY)`)
 	require.NoError(t, err)
 
-	const wantAttempts = 3
+	const wantAttempts = 4
 	attempts := 0
 	err = tidbutil.WithTx(ctx, testDB.DB, func(ctx context.Context, tx *tidbutil.Tx) error {
 		attempts++ //check-retry:ignore counting attempts across retries is the point of this test
 		if _, err := tx.ExecContext(ctx, `INSERT INTO t (id) VALUES (1)`); err != nil {
 			return err
 		}
-		if attempts < wantAttempts {
+		switch attempts {
+		case 1:
 			return &mysql.MySQLError{Number: 1213, Message: "synthetic deadlock"}
+		case 2:
+			return errs.Wrap(&mysql.MySQLError{Number: 1105, Message: "pessimistic lock retry limit reached"})
+		case 3:
+			return &mysql.MySQLError{Number: 1105, Message: "[executor:1105]Pessimistic lock retry limit reached: txn=42"}
 		}
 		return nil
 	})
@@ -650,14 +652,20 @@ func TestWithTx_DoesNotRetryNonRetryable(t *testing.T) {
 	_, err = testDB.DB.ExecContext(ctx, `CREATE TABLE t (id INT PRIMARY KEY)`)
 	require.NoError(t, err)
 
-	attempts := 0
-	dup := &mysql.MySQLError{Number: 1062, Message: "synthetic duplicate"}
-	err = tidbutil.WithTx(ctx, testDB.DB, func(ctx context.Context, tx *tidbutil.Tx) error {
-		attempts++ //check-retry:ignore counting attempts across retries is the point of this test
-		return dup
-	})
-	require.Error(t, err)
-	require.Equal(t, 1, attempts, "non-retryable errors must not retry")
+	for _, failure := range []*mysql.MySQLError{
+		{Number: 1062, Message: "synthetic duplicate"},
+		{Number: 1105, Message: "unrelated server error"},
+		{Number: 1105, Message: "invalid field 'pessimistic lock retry limit reached'"},
+		{Number: 1062, Message: "pessimistic lock retry limit reached"},
+	} {
+		attempts := 0
+		err = tidbutil.WithTx(ctx, testDB.DB, func(ctx context.Context, tx *tidbutil.Tx) error {
+			attempts++ //check-retry:ignore counting attempts across retries is the point of this test
+			return failure
+		})
+		require.ErrorIs(t, err, failure)
+		require.Equal(t, 1, attempts, "non-retryable errors must not retry")
+	}
 }
 
 // TestWithTx_CommitWithResults checks that CommitWithResults returns one

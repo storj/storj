@@ -252,7 +252,7 @@ func WithTx(ctx context.Context, db tagsql.DB, fn func(ctx context.Context, tx *
 
 	ctx = txutil.WithInsideTx(ctx)
 
-	retries, err := txutil.Retry(retrydb.ShouldRetry, func() error {
+	retries, err := txutil.Retry(retrydb.ShouldRetryTransaction, func() error {
 		return runTxOnce(ctx, db, fn)
 	})
 	mon.IntVal("transaction_retries").Observe(int64(retries))

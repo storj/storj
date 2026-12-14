@@ -8,12 +8,15 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/require"
 	"github.com/zeebo/errs"
 	"go.uber.org/zap/zaptest"
@@ -23,10 +26,41 @@ import (
 	"storj.io/storj/shared/dbutil/dx"
 	"storj.io/storj/shared/dbutil/pgutil/pgerrcode"
 	"storj.io/storj/shared/dbutil/pgxutil"
+	"storj.io/storj/shared/dbutil/retrydb"
 	"storj.io/storj/shared/dbutil/tempdb"
 	"storj.io/storj/shared/dbutil/txutil"
 	"storj.io/storj/shared/tagsql"
 )
+
+func TestRefusedConnection(t *testing.T) {
+	ctx := t.Context()
+	config, err := pgx.ParseConfig("host=127.0.0.1 sslmode=disable")
+	require.NoError(t, err)
+	dials := 0
+	config.DialFunc = func(_ context.Context, network, _ string) (net.Conn, error) {
+		dials++
+		return nil, &net.OpError{Op: "dial", Net: network, Err: syscall.ECONNREFUSED}
+	}
+	db := tagsql.Wrap(stdlib.OpenDB(*config))
+	defer func() { require.NoError(t, db.Close()) }()
+
+	// dbx uses ShouldRetry in a loop with no limit or backoff.
+	_, err = db.ExecContext(ctx, "SELECT 1")
+	require.ErrorIs(t, err, syscall.ECONNREFUSED)
+	require.Equal(t, 1, dials)
+	require.False(t, retrydb.ShouldRetry(err))
+
+	// Both transaction helpers allow ten retries after the first dial.
+	dials = 0
+	err = txutil.WithTx(ctx, db, nil, func(context.Context, tagsql.Tx) error { return nil })
+	require.ErrorIs(t, err, syscall.ECONNREFUSED)
+	require.Equal(t, 11, dials)
+
+	dials = 0
+	err = pgxutil.WithTx(ctx, db, func(context.Context, *pgxutil.Tx) error { return nil })
+	require.ErrorIs(t, err, syscall.ECONNREFUSED)
+	require.Equal(t, 11, dials)
+}
 
 func TestWithTx(t *testing.T) {
 	dbtest.Run(t, func(ctx *testcontext.Context, t *testing.T, connstr string) {

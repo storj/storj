@@ -45,7 +45,7 @@ func WithTx(ctx context.Context, db tagsql.DB, txOpts *sql.TxOptions, fn func(co
 
 	// Only the error of the transaction decides a retry, not the error of its rollback.
 	var rollbackErr error
-	retries, err := Retry(retrydb.ShouldRetry, func() (err error) {
+	retries, err := Retry(retrydb.ShouldRetryTransaction, func() (err error) {
 		err, rollbackErr = withTxOnce(ctx, db, txOpts, fn)
 		return err
 	})

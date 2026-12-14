@@ -19,6 +19,7 @@ const myErrorClassConstraintViolation = "23"
 const (
 	myErrBadNullError    = 1048 // ER_BAD_NULL_ERROR: column cannot be NULL.
 	myErrDupEntry        = 1062 // ER_DUP_ENTRY: duplicate key value.
+	myErrUnknown         = 1105 // ER_UNKNOWN_ERROR: TiDB uses this for several unrelated failures.
 	myErrLockWaitTimeout = 1205 // ER_LOCK_WAIT_TIMEOUT: lock acquisition timed out.
 	myErrSubquery1Row    = 1242 // ER_SUBQUERY_NO_1_ROW: subquery returns more than 1 row.
 )
@@ -78,5 +79,21 @@ func isTransactionConflict(err error) bool {
 	if !errors.As(err, &myerr) {
 		return false
 	}
-	return retrydb.ShouldRetry(myerr) || myerr.Number == myErrLockWaitTimeout
+	return retrydb.ShouldRetry(myerr) || myerr.Number == myErrLockWaitTimeout || isPessimisticLockRetryLimit(myerr)
+}
+
+// isPessimisticLockRetryLimit identifies a locking read that exhausted TiDB's
+// internal retries. Only the whole transaction may be retried after rollback.
+func isPessimisticLockRetryLimit(myerr *mysql.MySQLError) bool {
+	if myerr.Number != myErrUnknown {
+		return false
+	}
+	// 1105 is generic. Allow TiDB's [component:code] prefix and diagnostic
+	// suffix, but do not match an unrelated message quoting this text.
+	message := strings.TrimSpace(myerr.Message)
+	if strings.HasPrefix(message, "[") {
+		_, message, _ = strings.Cut(message, "]")
+	}
+	reason, _, _ := strings.Cut(message, ":")
+	return strings.EqualFold(strings.TrimSpace(reason), "pessimistic lock retry limit reached")
 }

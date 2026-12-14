@@ -20,21 +20,33 @@ var (
 	mon = monkit.Package()
 )
 
+type operation int
+
+const (
+	statement operation = iota
+	idempotentStatement
+	transaction
+)
+
 // ShouldRetry indicates, given a query execution error, whether the query
 // should be (and can safely be) retried.
 func ShouldRetry(err error) bool {
-	return shouldRetry(err, false)
+	return shouldRetry(err, statement)
 }
 
 // ShouldRetryIdempotent indicates, given a query execution error, whether an
 // idempotent query should be (and can safely be) retried.
 func ShouldRetryIdempotent(err error) bool {
-	return shouldRetry(err, true)
+	return shouldRetry(err, idempotentStatement)
 }
 
-// shouldRetry indicates, given a query execution error and whether the query
-// can be expected to be idempotent, whether the query should be retried.
-func shouldRetry(err error, isIdempotent bool) bool {
+// ShouldRetryTransaction reports whether txutil.Retry should retry a transaction.
+// It allows refused connections because txutil.Retry limits the number of attempts.
+func ShouldRetryTransaction(err error) bool {
+	return shouldRetry(err, transaction)
+}
+
+func shouldRetry(err error, op operation) bool {
 	// MySQL/TiDB conflict and serialization codes are checked before the
 	// SQLSTATE switch because pgerrcode.FromError pulls the SQLSTATE off a
 	// *MySQLError and TiDB write conflicts surface as the generic "HY000",
@@ -72,28 +84,27 @@ func shouldRetry(err error, isIdempotent bool) bool {
 		return false
 	}
 
-	// We don't retry in these situations (unless the query is marked as
-	// safely idempotent) because it's possible the query has already been
-	// executed and something went wrong before we received the result.
+	// A disconnect can leave the outcome unknown. Only idempotent
+	// statements can be retried in that case.
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		mon.Event("db_error_eof")
-		return isIdempotent
+		return op == idempotentStatement
 	}
 	if errors.Is(err, syscall.ECONNRESET) {
 		mon.Event("db_error_conn_reset")
-		return isIdempotent
+		return op == idempotentStatement
 	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		// A refused dial never reached the database, but dbx retries
+		// ordinary statements in a loop without a limit or backoff.
+		mon.Event("db_error_conn_refused")
+		return op == transaction || op == idempotentStatement
+	}
+
 	var netErr net.Error
 	if errors.As(err, &netErr) {
 		mon.Event("db_net_error")
-		return isIdempotent
-	}
-
-	if errors.Is(err, syscall.ECONNREFUSED) {
-		// In this case, we can be sure the query was not executed; we failed to
-		// talk to the db at all.
-		mon.Event("db_error_conn_refused")
-		return true
+		return op == idempotentStatement
 	}
 
 	return false
