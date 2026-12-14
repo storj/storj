@@ -31,6 +31,7 @@ import (
 	"storj.io/storj/satellite/entitlements"
 	"storj.io/storj/satellite/kms"
 	"storj.io/storj/satellite/metabase"
+	"storj.io/storj/satellite/metabase/metabasetest"
 	"storj.io/storj/satellite/nodeselection"
 	"storj.io/storj/satellite/payments/paymentsconfig"
 	"storj.io/uplink"
@@ -350,6 +351,101 @@ func runDeleteBucketTests(t *testing.T, ctx *testcontext.Context, planet *testpl
 		require.EqualValues(t, 3, delResp.DeletedObjectsCount)
 
 		requireBucketDeleted(t, bucketName)
+	})
+
+	t.Run("Delete bucket with Object Lock enabled with BypassGovernanceRetention respects Compliance and Legal Hold", func(t *testing.T) {
+		now := time.Now()
+
+		for _, tc := range []struct {
+			name        string
+			retention   metabase.Retention
+			legalHold   bool
+			deleteAllow bool
+		}{
+			{
+				name:      "active Compliance retention",
+				retention: metabase.Retention{Mode: storj.ComplianceMode, RetainUntil: now.Add(time.Hour)},
+			},
+			{
+				name:      "Legal Hold",
+				legalHold: true,
+			},
+			{
+				name:      "active Governance retention with Legal Hold",
+				retention: metabase.Retention{Mode: storj.GovernanceMode, RetainUntil: now.Add(time.Hour)},
+				legalHold: true,
+			},
+			{
+				name:        "active Governance retention",
+				retention:   metabase.Retention{Mode: storj.GovernanceMode, RetainUntil: now.Add(time.Hour)},
+				deleteAllow: true,
+			},
+			{
+				name:        "expired Compliance retention",
+				retention:   metabase.Retention{Mode: storj.ComplianceMode, RetainUntil: now.Add(-time.Hour)},
+				deleteAllow: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bucketName := metabase.BucketName(testrand.BucketName())
+				_, err := sat.DB.Buckets().CreateBucket(ctx, buckets.Bucket{
+					ProjectID: project.ID,
+					Name:      bucketName.String(),
+					ObjectLock: buckets.ObjectLockSettings{
+						Enabled: true,
+					},
+				})
+				require.NoError(t, err)
+
+				objStream := metabasetest.RandObjectStream()
+				objStream.ProjectID = project.ID
+				objStream.BucketName = bucketName
+				metabasetest.CreateObjectWithRetentionAndLegalHold(ctx, t, sat.Metabase.DB, objStream, tc.retention, tc.legalHold)
+
+				unlockedStream := metabasetest.RandObjectStream()
+				unlockedStream.ProjectID = project.ID
+				unlockedStream.BucketName = bucketName
+				metabasetest.CreateObject(ctx, t, sat.Metabase.DB, unlockedStream, 0)
+
+				delResp, err := endpoint.DeleteBucket(ctx, &pb.BucketDeleteRequest{
+					Header: &pb.RequestHeader{
+						ApiKey: ownerAPIKey.SerializeRaw(),
+					},
+					Name:                      []byte(bucketName),
+					DeleteAll:                 true,
+					BypassGovernanceRetention: true,
+				})
+
+				if tc.deleteAllow {
+					require.NoError(t, err)
+					require.EqualValues(t, 2, delResp.DeletedObjectsCount)
+					requireBucketDeleted(t, bucketName)
+					return
+				}
+
+				// BypassGovernanceRetention must only override Governance
+				// retention. Compliance retention and Legal Hold must
+				// survive a bulk bucket delete, and so must the bucket.
+				rpctest.AssertCode(t, err, rpcstatus.ObjectLockObjectProtected)
+				require.Nil(t, delResp)
+
+				_, err = sat.DB.Buckets().GetBucket(ctx, []byte(bucketName), project.ID)
+				require.NoError(t, err)
+
+				_, err = sat.Metabase.DB.GetObjectExactVersion(ctx, metabase.GetObjectExactVersion{
+					ObjectLocation: objStream.Location(),
+					Version:        objStream.Version,
+				})
+				require.NoError(t, err, "protected object was deleted")
+
+				// Unprotected objects are still deleted.
+				_, err = sat.Metabase.DB.GetObjectExactVersion(ctx, metabase.GetObjectExactVersion{
+					ObjectLocation: unlockedStream.Location(),
+					Version:        unlockedStream.Version,
+				})
+				require.True(t, metabase.ErrObjectNotFound.Has(err), "unprotected object was not deleted")
+			})
+		}
 	})
 
 	t.Run("Delete bucket as member", func(t *testing.T) {

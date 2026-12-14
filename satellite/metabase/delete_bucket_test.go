@@ -12,7 +12,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 
+	"storj.io/common/storj"
 	"storj.io/common/testcontext"
+	"storj.io/common/testrand"
 	"storj.io/common/uuid"
 	"storj.io/storj/satellite/metabase"
 	"storj.io/storj/satellite/metabase/metabasetest"
@@ -177,6 +179,132 @@ func TestDeleteAllBucketObjects(t *testing.T) {
 			}.Check(ctx, t, db)
 
 			metabasetest.Verify{}.Check(ctx, t, db)
+		})
+
+		t.Run("object lock", func(t *testing.T) {
+			now := time.Now()
+			future := now.Add(time.Hour)
+			past := now.Add(-time.Hour)
+
+			type lockedObject struct {
+				retention metabase.Retention
+				legalHold bool
+				// deleted reports whether the object is expected to be deleted
+				// without and with bypassing governance retention.
+				deleted, deletedWithBypass bool
+			}
+			objects := []lockedObject{
+				{deleted: true, deletedWithBypass: true},
+				{legalHold: true},
+				{retention: metabase.Retention{Mode: storj.ComplianceMode, RetainUntil: future}},
+				{retention: metabase.Retention{Mode: storj.ComplianceMode, RetainUntil: past}, deleted: true, deletedWithBypass: true},
+				{retention: metabase.Retention{Mode: storj.GovernanceMode, RetainUntil: future}, deletedWithBypass: true},
+				{retention: metabase.Retention{Mode: storj.GovernanceMode, RetainUntil: past}, deleted: true, deletedWithBypass: true},
+				{retention: metabase.Retention{Mode: storj.GovernanceMode, RetainUntil: future}, legalHold: true},
+				{retention: metabase.Retention{Mode: storj.ComplianceMode, RetainUntil: past}, legalHold: true},
+			}
+
+			for _, tc := range []struct {
+				name       string
+				objectLock metabase.ObjectLockDeleteOptions
+			}{
+				{name: "disabled", objectLock: metabase.ObjectLockDeleteOptions{}},
+				{name: "enabled", objectLock: metabase.ObjectLockDeleteOptions{Enabled: true}},
+				{name: "enabled with governance bypass", objectLock: metabase.ObjectLockDeleteOptions{Enabled: true, BypassGovernance: true}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+					root := metabasetest.RandObjectStream()
+					var expectedDeleted int64
+					var remaining []metabase.RawObject
+					for _, o := range objects {
+						obj := metabasetest.RandObjectStream()
+						obj.ProjectID = root.ProjectID
+						obj.BucketName = root.BucketName
+						object := metabasetest.CreateObjectWithRetentionAndLegalHold(ctx, t, db, obj, o.retention, o.legalHold)
+
+						deleted := !tc.objectLock.Enabled ||
+							(o.deleted && !tc.objectLock.BypassGovernance) ||
+							(o.deletedWithBypass && tc.objectLock.BypassGovernance)
+						if deleted {
+							expectedDeleted++
+						} else {
+							remaining = append(remaining, metabase.RawObject(object))
+						}
+					}
+
+					// BatchSize 1 ensures that protected objects don't stop the
+					// deletion of the remaining objects.
+					metabasetest.DeleteAllBucketObjects{
+						Opts: metabase.DeleteAllBucketObjects{
+							Bucket:     root.Location().Bucket(),
+							BatchSize:  1,
+							ObjectLock: tc.objectLock,
+						},
+						Deleted: expectedDeleted,
+					}.Check(ctx, t, db)
+
+					metabasetest.Verify{Objects: remaining}.Check(ctx, t, db)
+				})
+			}
+		})
+
+		t.Run("object lock with versions", func(t *testing.T) {
+			compliance := metabase.Retention{Mode: storj.ComplianceMode, RetainUntil: time.Now().Add(time.Hour)}
+
+			for _, batchSize := range []int{1, 2, 3, 50} {
+				t.Run(fmt.Sprintf("batch size %d", batchSize), func(t *testing.T) {
+					defer metabasetest.DeleteAll{}.Check(ctx, t, db)
+
+					// Protected and unprotected versions of the same keys are
+					// interleaved, so batches have to continue between versions
+					// of a key.
+					root := metabasetest.RandObjectStream()
+					var remaining []metabase.RawObject
+					for _, key := range []metabase.ObjectKey{"a", "b", "c"} {
+						for version := metabase.Version(1); version <= 4; version++ {
+							obj := root
+							obj.ObjectKey = key
+							obj.Version = version
+							obj.StreamID = testrand.UUID()
+
+							protected := version%2 == 0
+							var retention metabase.Retention
+							if protected {
+								retention = compliance
+							}
+							metabasetest.BeginObjectExactVersion{
+								Opts: metabase.BeginObjectExactVersion{
+									ObjectStream: obj,
+									Encryption:   metabasetest.DefaultEncryption,
+									Retention:    retention,
+								},
+							}.Check(ctx, t, db)
+							object := metabasetest.CommitObject{
+								Opts: metabase.CommitObject{
+									ObjectStream: obj,
+									Versioned:    true,
+								},
+							}.Check(ctx, t, db)
+							if protected {
+								remaining = append(remaining, metabase.RawObject(object))
+							}
+						}
+					}
+
+					metabasetest.DeleteAllBucketObjects{
+						Opts: metabase.DeleteAllBucketObjects{
+							Bucket:     root.Location().Bucket(),
+							BatchSize:  batchSize,
+							ObjectLock: metabase.ObjectLockDeleteOptions{Enabled: true, BypassGovernance: true},
+						},
+						Deleted: 6,
+					}.Check(ctx, t, db)
+
+					metabasetest.Verify{Objects: remaining}.Check(ctx, t, db)
+				})
+			}
 		})
 	})
 }

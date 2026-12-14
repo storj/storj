@@ -471,11 +471,11 @@ func (endpoint *Endpoint) DeleteBucket(ctx context.Context, req *pb.BucketDelete
 		}
 	}
 
-	lockEnabled := bucket.ObjectLock.Enabled
-	if req.BypassGovernanceRetention {
-		lockEnabled = false
-	}
-	if lockEnabled && req.DeleteAll {
+	// Deleting all objects in an Object Lock bucket requires the caller to
+	// explicitly bypass Governance retention. Even then, objects under Legal
+	// Hold or active Compliance retention are protected: they are skipped by
+	// DeleteAllBucketObjects, which keeps the bucket from being deleted.
+	if bucket.ObjectLock.Enabled && req.DeleteAll && !req.BypassGovernanceRetention {
 		return nil, rpcstatus.Error(rpcstatus.PermissionDenied, unauthorizedErrMsg)
 	}
 
@@ -521,7 +521,7 @@ func (endpoint *Endpoint) DeleteBucket(ctx context.Context, req *pb.BucketDelete
 			transmitEvent := endpoint.shouldTransmitEvent(ctx, bucket.ProjectID, bucket.Name, nil,
 				s3event.ObjectRemovedDelete.S3Name(), s3event.ObjectRemovedDeleteMarkerCreated.S3Name())
 
-			deletedObjCount, err := endpoint.deleteBucketNotEmpty(ctx, keyInfo.ProjectPublicID, bucket, transmitEvent)
+			deletedObjCount, err := endpoint.deleteBucketNotEmpty(ctx, keyInfo.ProjectPublicID, bucket, transmitEvent, req.BypassGovernanceRetention)
 			if err != nil {
 				return nil, err
 			}
@@ -577,8 +577,10 @@ func (endpoint *Endpoint) isBucketEmpty(ctx context.Context, projectID uuid.UUID
 }
 
 // deleteBucketNotEmpty deletes all objects from bucket and deletes this bucket.
+// If the bucket has Object Lock enabled, objects protected by Object Lock are
+// not deleted, and the bucket is kept when any of them remain.
 // On success, it returns only the number of deleted objects.
-func (endpoint *Endpoint) deleteBucketNotEmpty(ctx context.Context, projectPublicID uuid.UUID, bucket buckets.Bucket, transmitEvent bool) (_ int64, err error) {
+func (endpoint *Endpoint) deleteBucketNotEmpty(ctx context.Context, projectPublicID uuid.UUID, bucket buckets.Bucket, transmitEvent, bypassGovernance bool) (_ int64, err error) {
 	defer mon.Task()(&ctx)(&err)
 
 	// Use callback to process remainder charges per batch, avoiding unbounded memory growth.
@@ -603,8 +605,12 @@ func (endpoint *Endpoint) deleteBucketNotEmpty(ctx context.Context, projectPubli
 			ProjectID:  bucket.ProjectID,
 			BucketName: metabase.BucketName(bucket.Name),
 		},
-		BatchSize:        endpoint.config.TestingDeleteBucketBatchSize,
-		TransmitEvent:    transmitEvent,
+		BatchSize:     endpoint.config.TestingDeleteBucketBatchSize,
+		TransmitEvent: transmitEvent,
+		ObjectLock: metabase.ObjectLockDeleteOptions{
+			Enabled:          bucket.ObjectLock.Enabled,
+			BypassGovernance: bypassGovernance,
+		},
 		OnObjectsDeleted: onRemainderInfo,
 	})
 	if err != nil {
@@ -614,6 +620,9 @@ func (endpoint *Endpoint) deleteBucketNotEmpty(ctx context.Context, projectPubli
 	err = endpoint.deleteBucket(ctx, bucket, projectPublicID)
 	if err != nil {
 		if ErrBucketNotEmpty.Has(err) {
+			if bucket.ObjectLock.Enabled {
+				return deletedCount, rpcstatus.Error(rpcstatus.ObjectLockObjectProtected, "cannot delete the bucket because it contains objects protected by Object Lock settings")
+			}
 			return deletedCount, rpcstatus.Error(rpcstatus.FailedPrecondition, "cannot delete the bucket because it's being used by another process")
 		}
 		if buckets.ErrBucketNotFound.Has(err) {
