@@ -766,8 +766,8 @@ sigs.k8s.io/structured-merge-diff/v4 v4.6.0 h1:IUA9nvMmnKWcj5jl84xn+T5MnlZKThmUW
 sigs.k8s.io/structured-merge-diff/v4 v4.6.0/go.mod h1:dDy58f92j70zLsuZVuUX5Wp9vtxXpaZnkPGWeqDfCps=
 sigs.k8s.io/yaml v1.4.0 h1:Mk1wCc2gy/F0THH0TAp1QYyJNzRm2KCLy3o5ASXVI5E=
 sigs.k8s.io/yaml v1.4.0/go.mod h1:Ejl7/uTz7PSA4eKMyQCUTnhZYNmLIl+5c2lQPGR2BPY=
-storj.io/common v0.0.0-20261203081919-838bb8e53224 h1:UQh9ut7o4/NAoh4kVP+SLFPX6gKFOfQlFxu3Y5aRsNQ=
-storj.io/common v0.0.0-20261203081919-838bb8e53224/go.mod h1:PzSR1X0faQrzm7Ed5usDHYKGt6irUqE6cdiu0mjH1gU=
+storj.io/common v0.0.0-20261214092722-dbbd1ac89624 h1:57QsxibymMENb+bW3zzE6ErbdWUTr64YvwULsjbs+Pg=
+storj.io/common v0.0.0-20261214092722-dbbd1ac89624/go.mod h1:PzSR1X0faQrzm7Ed5usDHYKGt6irUqE6cdiu0mjH1gU=
 storj.io/drpc v1.1.1 h1:KgIqITa0xxqikzGFopM3zd7dsq2zTYTmQ5QsyGmOV8M=
 storj.io/drpc v1.1.1/go.mod h1:TgCXFNc1OpxBZdCMtpybjNjkvr4h8VLWsRyEzDSyvvg=
 storj.io/eventkit v0.0.0-20261126151002-b51457980d73 h1:C09Bp+q3wO7QRA3isW69eUaPk556F+xPeZrOfsywcsE=

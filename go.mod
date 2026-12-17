@@ -108,7 +108,7 @@ require (
 	k8s.io/api v0.33.3
 	k8s.io/apimachinery v0.33.3
 	k8s.io/client-go v0.33.3
-	storj.io/common v0.0.0-20261203081919-838bb8e53224
+	storj.io/common v0.0.0-20261214092722-dbbd1ac89624
 	storj.io/drpc v1.1.1
 	storj.io/eventkit v0.0.0-20261126151002-b51457980d73
 	storj.io/minmaxheap v0.0.0-20250403032542-1e24a6fe9c16
