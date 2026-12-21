@@ -42,7 +42,7 @@ func (endpoint *Endpoint) BeginDeleteObject(ctx context.Context, req *pb.ObjectB
 		return nil, err
 	}
 	conditional := !ifMatch.IsZero()
-	if conditional && len(req.ObjectVersion) > 0 {
+	if conditional && (len(req.ObjectVersion) > 0 || req.NullVersion) {
 		return nil, rpcstatus.Error(rpcstatus.InvalidArgument, "A deletion can't be conditional when it names an object version")
 	}
 	if conditional && req.GetStatus() == int32(metabase.Pending) {
@@ -110,6 +110,10 @@ func (endpoint *Endpoint) BeginDeleteObject(ctx context.Context, req *pb.ObjectB
 
 	var deletedObjects []*pb.Object
 
+	if req.NullVersion && req.GetStatus() == int32(metabase.Pending) {
+		return nil, rpcstatus.Error(rpcstatus.InvalidArgument, "null_version cannot be used for a pending object")
+	}
+
 	if req.GetStatus() == int32(metabase.Pending) {
 		if req.StreamId == nil {
 			return nil, rpcstatus.Error(rpcstatus.InvalidArgument, "StreamID missing")
@@ -144,6 +148,7 @@ func (endpoint *Endpoint) BeginDeleteObject(ctx context.Context, req *pb.ObjectB
 			},
 			ProjectPublicID:     keyInfo.ProjectPublicID,
 			Version:             req.ObjectVersion,
+			NullVersion:         req.NullVersion,
 			BypassGovernance:    req.BypassGovernanceRetention,
 			ReportMissingBucket: req.ReportMissingBucket,
 			IfMatch:             ifMatch,
@@ -212,6 +217,7 @@ type DeleteCommittedObject struct {
 	metabase.ObjectLocation
 	ProjectPublicID  uuid.UUID
 	Version          []byte
+	NullVersion      bool
 	BypassGovernance bool
 
 	// ReportMissingBucket makes a missing bucket an error, rather than a deletion of nothing.
@@ -249,7 +255,32 @@ func (endpoint *Endpoint) DeleteCommittedObject(ctx context.Context, opts Delete
 	}
 
 	var result metabase.DeleteObjectResult
-	if len(opts.Version) == 0 {
+	if opts.NullVersion {
+		var nullObject metabase.Object
+		nullObject, err = endpoint.metabase.GetObjectNullVersion(ctx, metabase.GetObjectNullVersion{
+			ObjectLocation: req,
+		})
+		if err != nil {
+			if metabase.ErrObjectNotFound.Has(err) {
+				// S3 treats deleting a version that does not exist as a no-op.
+				return nil, nil
+			}
+			return nil, Error.Wrap(err)
+		}
+
+		result, err = endpoint.metabase.DeleteObjectExactVersion(ctx, metabase.DeleteObjectExactVersion{
+			ObjectLocation: req,
+			Version:        nullObject.Version,
+			StreamIDSuffix: nullObject.StreamVersionID().StreamIDSuffix(),
+
+			ObjectLock: metabase.ObjectLockDeleteOptions{
+				Enabled:          bucketData.ObjectLock.Enabled,
+				BypassGovernance: opts.BypassGovernance,
+			},
+
+			TransmitEvent: endpoint.shouldTransmitEvent(ctx, opts.ProjectID, opts.BucketName.String(), []byte(opts.ObjectKey), s3event.ObjectRemovedDelete.S3Name()),
+		})
+	} else if len(opts.Version) == 0 {
 		versioned := bucketData.Versioning == buckets.VersioningEnabled
 		suspended := bucketData.Versioning == buckets.VersioningSuspended
 
@@ -399,7 +430,7 @@ func (endpoint *Endpoint) DeleteObjects(ctx context.Context, req *pb.DeleteObjec
 		if ifMatch.IsZero() {
 			continue
 		}
-		if len(item.ObjectVersion) > 0 {
+		if len(item.ObjectVersion) > 0 || item.NullVersion {
 			return nil, rpcstatus.Error(rpcstatus.InvalidArgument, "A deletion can't be conditional when it names an object version")
 		}
 		conditions[item] = ifMatch
@@ -425,6 +456,7 @@ func (endpoint *Endpoint) DeleteObjects(ctx context.Context, req *pb.DeleteObjec
 			resp.Items = append(resp.Items, &pb.DeleteObjectsResponseItem{
 				EncryptedObjectKey:     item.EncryptedObjectKey,
 				RequestedObjectVersion: item.ObjectVersion,
+				RequestedNullVersion:   item.NullVersion,
 				Status:                 pb.DeleteObjectsResponseItem_UNAUTHORIZED,
 			})
 		}
@@ -495,6 +527,7 @@ func (endpoint *Endpoint) DeleteObjects(ctx context.Context, req *pb.DeleteObjec
 			resp.Items = append(resp.Items, &pb.DeleteObjectsResponseItem{
 				EncryptedObjectKey:     item.EncryptedObjectKey,
 				RequestedObjectVersion: item.ObjectVersion,
+				RequestedNullVersion:   item.NullVersion,
 				Status:                 pb.DeleteObjectsResponseItem_UNAUTHORIZED,
 			})
 		}
@@ -528,7 +561,8 @@ func (endpoint *Endpoint) DeleteObjects(ctx context.Context, req *pb.DeleteObjec
 			}
 
 			deleteObjectsItem := metabase.DeleteObjectsItem{
-				ObjectKey: metabase.ObjectKey(objectKey),
+				ObjectKey:   metabase.ObjectKey(objectKey),
+				NullVersion: item.NullVersion,
 			}
 			if len(item.ObjectVersion) != 0 {
 				deleteObjectsItem.StreamVersionID = metabase.StreamVersionID(item.ObjectVersion)
@@ -595,8 +629,9 @@ func addDeleteObjectsResultToProto(pbResult *pb.DeleteObjectsResponse, metabaseR
 		}
 
 		pbResponseItem := &pb.DeleteObjectsResponseItem{
-			EncryptedObjectKey: unsafeStringToBytes(string(metabaseItem.ObjectKey)),
-			Status:             pb.DeleteObjectsResponseItem_Status(metabaseItem.Status),
+			EncryptedObjectKey:   unsafeStringToBytes(string(metabaseItem.ObjectKey)),
+			RequestedNullVersion: metabaseItem.RequestedNullVersion,
+			Status:               pb.DeleteObjectsResponseItem_Status(metabaseItem.Status),
 		}
 
 		if !metabaseItem.RequestedStreamVersionID.IsZero() {
@@ -641,6 +676,12 @@ func deduplicateDeleteObjectsItems(req *pb.DeleteObjectsRequest) {
 func cmpDeleteObjectsRequestItem(a, b *pb.DeleteObjectsRequestItem) int {
 	if cmp := cmpBytes(a.EncryptedObjectKey, b.EncryptedObjectKey); cmp != 0 {
 		return cmp
+	}
+	if a.NullVersion != b.NullVersion {
+		if !a.NullVersion {
+			return -1
+		}
+		return 1
 	}
 	return cmpBytes(a.ObjectVersion, b.ObjectVersion)
 }
