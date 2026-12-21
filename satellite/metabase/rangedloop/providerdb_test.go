@@ -124,14 +124,18 @@ func runTest(ctx *testcontext.Context, t *testing.T, db *metabase.DB, in in, exp
 		createSegment(ctx, t, db, u)
 	}
 
-	// TiDB disables relative reads below one second. Wait until the
-	// provider's stale read can see both the schema and the fixture.
-	const interval = -time.Second
-	if asOf := db.Implementation().AsOfSystemInterval(interval); asOf != "" {
+	// Use the same snapshot for the fixture check and every range. A
+	// relative interval would pick a new timestamp for each query.
+	var snapshot time.Time
+	if rangedloop.ServesFixedReadTimestamp(db.Implementations()) {
 		raw := db.ChooseAdapter(uuid.UUID{}).(interface{ UnderlyingDB() tagsql.DB }).UnderlyingDB()
+		const lag = 100 * time.Millisecond
 		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			now, err := db.Now(ctx)
+			require.NoError(c, err)
+			snapshot = now.Add(-lag)
 			// Consecutive cases can have the same count in different ranges.
-			rows, err := raw.QueryContext(ctx, "SELECT stream_id FROM segments"+asOf)
+			rows, err := raw.QueryContext(ctx, "SELECT stream_id FROM segments"+db.Implementation().AsOfSystemTime(snapshot))
 			require.NoError(c, err)
 			defer func() { require.NoError(c, rows.Close()) }()
 			var ids []string
@@ -142,14 +146,12 @@ func runTest(ctx *testcontext.Context, t *testing.T, db *metabase.DB, in in, exp
 			}
 			require.NoError(c, rows.Err())
 			require.ElementsMatch(c, in.streamIDs, ids)
-		}, 10*time.Second, -interval)
+		}, 10*time.Second, lag)
 	}
 
-	provider := rangedloop.NewMetabaseRangeSplitter(zap.NewNop(), db, rangedloop.Config{
-		AsOfSystemInterval: interval,
-		StaleInterval:      -1 * time.Microsecond,
-		BatchSize:          in.batchSize,
-	})
+	provider := rangedloop.NewMetabaseRangeSplitterWithReadTimestamp(zap.NewNop(), db, rangedloop.Config{
+		BatchSize: in.batchSize,
+	}, snapshot)
 	ranges, err := provider.CreateRanges(ctx, in.nRanges, in.batchSize)
 	require.NoError(t, err)
 
